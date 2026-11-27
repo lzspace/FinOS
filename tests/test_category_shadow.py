@@ -10,6 +10,7 @@ from unittest.mock import patch
 from cryptography.fernet import Fernet
 
 from finance_extension.category_shadow import (
+    _wilson_lower_bound,
     category_evaluation_summary,
     category_shadow_status,
     correct_category_suggestion,
@@ -112,6 +113,69 @@ class CategoryShadowTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.store.close()
         self.temporary.cleanup()
+
+    def test_time_separated_evaluation_uses_only_memory_available_before_held_out_month(self) -> None:
+        def add(date: str, amount: str, description: str) -> str:
+            source = self.root / f"synthetic-{date}.csv"
+            source.write_text(
+                "booking_date,value_date,amount,currency,counterparty,description\n"
+                f"{date},{date},{amount},EUR,REWE CITY,{description}\n",
+                encoding="utf-8",
+            )
+            normalize_batch(self.store, import_csv(self.store, source, "acc_giro"))
+            return self.store.events("TransactionNormalized")[-1]["payload"]["transaction_id"]
+
+        confirm_classification(self.store, self.debit, "FOOD_GROCERIES")
+        future = add("2026-09-01", "-70.00", "Zukünftiger Einkauf")
+        confirm_classification(self.store, future, "LEISURE")
+        target = add("2026-08-01", "-41.00", "Synthetischer Prüfeinkauf")
+        recent_past = add("2026-07-29", "-51.00", "Spät bestätigter Einkauf")
+        confirm_classification(self.store, recent_past, "OTHER_EXPENSE")
+        confirm_classification(self.store, target, "FOOD_GROCERIES")
+        reference = active_classifications(self.store)[target]["event_id"]
+        enable_category_shadow_mode(self.store)
+        model = MockLocalModelProvider()
+        api = FinanceApplicationService(self.store, local_model_service=model)
+        job = api.command("StartLocalAIEvaluationJob", {"holdout_month": "2026-08"})["result"]
+        self.assertEqual(job["total"], 1)
+        confirm_classification(self.store, target, "LEISURE")
+        api.command("AdvanceLocalAIJob", {"job_id": job["run_id"], "processed": 0})
+        context = json.loads(model.requests[0].prompt)["classification_memory_context"]
+        self.assertEqual(context["retrieved_count"], 1)
+        self.assertEqual(context["examples"][0]["category_code"], "FOOD_GROCERIES")
+        score = self.store.events("TemporalCategoryPredictionScored")[0]["payload"]
+        self.assertEqual(score["reference_event_id"], reference)
+        self.assertTrue(score["correct"])
+        self.assertEqual(self.store.events("CategorySuggestionGenerated"), [])
+        self.assertEqual(active_classifications(self.store)[target]["payload"]["category_code"], "LEISURE")
+        report = api.query("GetTemporalCategoryEvaluation", {"month": "2026-08"})["data"]
+        self.assertEqual(report["cohorts"][0]["sample_count"], 1)
+        self.assertLess(report["cohorts"][0]["lower_bound"], 0.97)
+        self.assertEqual(report["cohorts"][-1]["sample_count"], 1)
+
+    def test_holdout_prediction_and_checkpoint_commit_together(self) -> None:
+        confirm_classification(self.store, self.debit, "FOOD_GROCERIES")
+        enable_category_shadow_mode(self.store)
+        model = MockLocalModelProvider()
+        api = FinanceApplicationService(self.store, local_model_service=model)
+        job = api.command("StartLocalAIEvaluationJob", {"holdout_month": "2026-07"})["result"]
+        payload = {"job_id": job["run_id"], "processed": 0}
+        with patch.object(self.store, "append_events", side_effect=RuntimeError("write interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "write interrupted"):
+                api.command("AdvanceLocalAIJob", payload)
+        self.assertEqual(self.store.events("TemporalCategoryPredictionScored"), [])
+        self.assertEqual(get_category_evaluation_run(self.store, job["run_id"])["processed"], 0)
+        completed = api.command("AdvanceLocalAIJob", payload)["result"]
+        self.assertEqual(completed["status"], "COMPLETED")
+        checkpoint = self.store.events("CategoryEvaluationRunProgressed")[0]
+        score = self.store.events("TemporalCategoryPredictionScored")[0]
+        self.assertEqual(checkpoint["correlation_id"], score["correlation_id"])
+        self.assertEqual(api.query("ListLocalAIJobs")["data"]["jobs"], [completed])
+
+    def test_small_conflict_free_sample_is_not_a_97_percent_lower_bound(self) -> None:
+        self.assertIsNone(_wilson_lower_bound(0, 0))
+        self.assertLess(_wilson_lower_bound(20, 20), 0.97)
+        self.assertGreater(_wilson_lower_bound(100, 100), 0.97)
 
     def test_debit_and_credit_are_eligible_and_input_is_minimized(self) -> None:
         self.assertTrue(transaction_eligibility(self.store, self.debit)["eligible"])

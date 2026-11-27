@@ -17,9 +17,11 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .store import LocalFinanceStore
+from .provider_memory import confirmed_provider_decisions
 
 MEMORY_POLICY_VERSION = "classification-memory@1.0.0"
 RETRIEVAL_POLICY_VERSION = "classification-memory-retrieval@1.0.0"
+TEMPORAL_RETRIEVAL_POLICY_VERSION = "classification-memory-temporal@1.0.0"
 MAX_CONFLICT_RATE = 0.20
 
 _MERCHANT_NOISE = frozenset(
@@ -137,9 +139,14 @@ def _event(
     }
 
 
-def active_memory_entries(store: LocalFinanceStore) -> dict[str, dict[str, Any]]:
+def active_memory_entries(
+    store: LocalFinanceStore, *, through_sequence: int | None = None,
+) -> dict[str, dict[str, Any]]:
     active: dict[str, dict[str, Any]] = {}
-    for event in store.events():
+    events = store.events() if through_sequence is None else store.events_snapshot(
+        through_sequence=through_sequence,
+    )
+    for event in events:
         if event["event_type"] == "ClassificationMemoryRecorded":
             active[event["payload"]["memory_id"]] = event["payload"]
         elif event["event_type"] == "ClassificationMemorySuperseded":
@@ -358,6 +365,8 @@ def retrieve_classification_context(
     transaction_id: str,
     *,
     max_examples: int = 5,
+    use_confirmed_provider: bool = False,
+    training_cutoff: tuple[str, int] | None = None,
 ) -> dict[str, Any]:
     """Return a privacy-minimized, leakage-safe few-shot context."""
 
@@ -367,16 +376,34 @@ def retrieve_classification_context(
         for event in store.events("TransactionNormalized")
     }
     target = transactions.get(transaction_id)
-    entries = active_memory_entries(store)
+    version = RETRIEVAL_POLICY_VERSION
+    if training_cutoff is None:
+        entries = active_memory_entries(store)
+    else:
+        cutoff_date, cutoff_sequence = training_cutoff
+        version = TEMPORAL_RETRIEVAL_POLICY_VERSION
+        entries = {
+            key: entry for key, entry in active_memory_entries(
+                store, through_sequence=cutoff_sequence,
+            ).items()
+            if (booking_date := transactions.get(entry["source_transaction_id"], {}).get("booking_date"))
+            and booking_date < cutoff_date
+        }
     snapshot = memory_fingerprint(store, entries)
     if target is None:
         return {
             "examples": [],
-            "retrieval_policy_version": RETRIEVAL_POLICY_VERSION,
+            "retrieval_policy_version": version,
             "memory_snapshot_version": snapshot,
             "retrieved_count": 0,
         }
 
+    providers = confirmed_provider_decisions(store) if use_confirmed_provider and training_cutoff is None else {}
+    confirmed_provider = providers.get(transaction_id)
+    target_provider = (
+        unicodedata.normalize("NFKC", confirmed_provider["name"]).casefold()
+        if confirmed_provider else None
+    )
     target_identity = (
         normalize_merchant(str(target.get("counterparty", ""))),
         description_signature(str(target.get("normalized_description", ""))),
@@ -405,6 +432,11 @@ def retrieve_classification_context(
         score = 0
         if entry["normalized_merchant"] == target_identity[0]:
             score += 100
+        source_provider = providers.get(source_id)
+        if target_provider and source_provider and (
+            unicodedata.normalize("NFKC", source_provider["name"]).casefold() == target_provider
+        ):
+            score += 120
         if entry["description_signature"] and entry["description_signature"] == target_identity[1]:
             score += 60
         if entry.get("amount_signature") == target_identity[3]:
@@ -438,9 +470,13 @@ def retrieve_classification_context(
             break
     return {
         "examples": examples,
-        "retrieval_policy_version": RETRIEVAL_POLICY_VERSION,
+        "retrieval_policy_version": version,
         "memory_snapshot_version": snapshot,
         "retrieved_count": len(examples),
+        **({
+            "confirmed_provider_name": confirmed_provider["name"],
+            "provider_name_decision_id": confirmed_provider["decision_id"],
+        } if confirmed_provider else {}),
     }
 
 

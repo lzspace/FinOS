@@ -323,6 +323,17 @@ export function mockQuery(name: string, payload: Record<string, unknown> = {}): 
       })),
     }),
     GetCategorySuggestionReviewSummary: envelope({ unclassified_count: 2, pending_count: 2, confirmed_today_count: 1, corrected_count: 1, stale_count: 0, automatic_acceptance: false }),
+    GetLocalSuggestionRun: envelope(null),
+    ListLocalAIJobs: envelope({ jobs: [] }),
+    GetTemporalCategoryEvaluation: envelope({ status: "NO_COMPLETED_RUN" }),
+    GetProviderMemoryReport: envelope({
+      periods: [], aliases: 0, conflicting_families: 0, hit_rate: null, conflict_rate: null,
+      llm_avoidance_rate: null, sources: Object.fromEntries(["MEMORY", "LLM"].map((source) => [source, {
+        attempts: 0, suggestions: 0, verified: 0, rejected: 0, accuracy: null, correction_rate: null, mean_duration_ms: null,
+      }])),
+    }),
+    PreviewLocalSuggestionRun: envelope({ transaction_count: 0, category_count: 0, merchant_count: 0 }),
+    ListPendingMerchantNameSuggestions: envelope({ suggestions: [] }, "EMPTY"),
     ListPendingCategorySuggestions: payload.period === "2026-07" ? envelope({ suggestions: [
       { suggestion_id: "csg_11111111111111111111111111111111", transaction_id: "txn_108", category_code: "FOOD_RESTAURANTS", status: "PENDING", raw_confidence: 0.982, confidence_kind: "MODEL_SELF_REPORTED_CONFIDENCE", alternatives: [{ category_code: "FOOD_GROCERIES", confidence: 0.012 }, { category_code: "OTHER_EXPENSE", confidence: 0.006 }], reason_codes: ["MERCHANT_SEMANTICS", "DESCRIPTION_SEMANTICS"], model_id: "finance-assistant-small", model_version: "1.0.0", merchant: "Café Morgen", description: "Kartenzahlung", amount: "-11.80", currency: "EUR", historical_accuracy: null },
     ] }) : payload.period ? envelope({ suggestions: [] }, "EMPTY") : envelope({ suggestions: [
@@ -387,5 +398,25 @@ export function mockQuery(name: string, payload: Record<string, unknown> = {}): 
       comparison: { accuracy_without_memory: null, accuracy_with_memory: null, precision_without_memory: null, precision_with_memory: null, llm_calls_without_memory: 0, llm_calls_with_memory: 0, user_correction_rate: null, user_correction_rate_without_memory: null, user_correction_rate_with_memory: null, memory_hit_rate: 0, memory_conflict_rate: 0, without_memory_sample_count: 0, with_memory_sample_count: 0 },
     }),
   };
+  if (name === "GetReviewInbox" && (payload.review_type || payload.account_id)) {
+    const base = responses.GetReviewInbox.data as {
+      items: Array<{ review_type: string; severity: string; account_ids: string[] }>;
+    };
+    const items = base.items.filter((item) =>
+      (!payload.review_type || item.review_type === payload.review_type)
+      && (!payload.account_id || item.account_ids.includes(String(payload.account_id))),
+    );
+    const types = ["CATEGORY", "AI_SUGGESTION", "BALANCE", "IMPORT", "RELATION", "FORMAT_CHANGE"];
+    return envelope({
+      total_open: items.length,
+      items_by_type: Object.fromEntries(types.map((type) => [type, items.filter((item) => item.review_type === type).length])),
+      severity: Object.fromEntries(["ERROR", "WARNING", "INFO"].map((severity) => [severity, items.filter((item) => item.severity === severity).length])),
+      items,
+      next_cursor: null,
+      has_more: false,
+      page_size: 200,
+      pagination_version: "1.0.0",
+    });
+  }
   return responses[name] ?? envelope(null, "EMPTY");
 }

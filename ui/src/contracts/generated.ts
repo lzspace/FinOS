@@ -212,6 +212,7 @@ export interface AccountDetailWorkspace {
 }
 
 export interface AccountTransactionRow {
+  merchant_display_name?: string;
   transaction_id: string;
   account_id: string;
   booking_date: string;
@@ -517,6 +518,7 @@ export interface Transaction {
   amount: string;
   currency: string;
   counterparty: string;
+  merchant_display_name?: string;
   description?: string;
   normalized_description?: string;
   category_code: string;

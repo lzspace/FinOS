@@ -10,11 +10,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 from time import monotonic
 from typing import Any, Callable
 
 from . import __version__
+from .ai_jobs import (
+    advance_local_ai_job,
+    control_local_ai_job,
+    list_local_ai_jobs,
+    start_evaluation_job,
+)
 from .accounts import (
     account_balance_history,
     account_overview,
@@ -59,6 +66,22 @@ from .classification import (
     reject_classification,
 )
 from .classification_memory import classification_memory_summary
+from .provider_memory import (
+    confirmed_provider_decisions,
+    merchant_display_names,
+    provider_memory_report,
+)
+from .suggestion_runs import (
+    advance_suggestion_run,
+    correct_confirmed_merchant_name,
+    decide_merchant_name,
+    latest_suggestion_run,
+    pending_merchant_names,
+    set_suggestion_run_status,
+    start_suggestion_run,
+    suggestion_run_preview,
+    validate_command as validate_suggestion_command,
+)
 from .category_shadow import (
     cancel_category_evaluation_run,
     category_evaluation_summary,
@@ -82,6 +105,7 @@ from .category_shadow import (
     resume_category_evaluation_run,
     reject_category_suggestion,
     start_category_evaluation_run,
+    temporal_category_report,
 )
 from .categories import categories, create_category, rename_category, set_category_archived
 from .crypto import KeyProvider, KeychainKeyProvider
@@ -170,7 +194,7 @@ from .reconciliation import (
     relation_review,
 )
 from .read_models import ProjectionDefinition, ProjectionRegistry
-from .review_inbox import review_inbox
+from .review_inbox import REVIEW_TYPES, review_inbox
 from .monthly_workspace import monthly_workspace_status
 from .recovery import (
     create_backup,
@@ -662,6 +686,7 @@ class FinanceApplicationService:
             "GetCategoryShadowStatus": self._category_shadow_status,
             "PreviewCategoryEvaluationRun": self._category_evaluation_preview,
             "GetCategoryEvaluationSummary": self._category_evaluation_summary,
+            "GetTemporalCategoryEvaluation": self._temporal_category_evaluation,
             "GetCategoryEvaluationByCategory": self._category_evaluation_by_category,
             "GetCategoryEvaluationThresholds": self._category_evaluation_thresholds,
             "GetCategoryEvaluationRun": self._category_evaluation_run,
@@ -671,6 +696,11 @@ class FinanceApplicationService:
             "GetTransactionCategorySuggestion": self._transaction_category_suggestion,
             "ListPendingCategorySuggestions": self._pending_category_suggestions,
             "GetCategorySuggestionReviewSummary": self._category_suggestion_review_summary,
+            "PreviewLocalSuggestionRun": self._local_suggestion_preview,
+            "GetLocalSuggestionRun": self._local_suggestion_run,
+            "ListLocalAIJobs": self._local_ai_jobs,
+            "ListPendingMerchantNameSuggestions": self._pending_merchant_names,
+            "GetProviderMemoryReport": self._provider_memory_report,
             "ListClassificationRules": self._classification_rules,
             "GetClassificationMemory": self._classification_memory,
             "GetQueryPerformanceSummary": self._query_performance_summary,
@@ -1018,6 +1048,7 @@ class FinanceApplicationService:
             period_start = f"{month}-01" if isinstance(month, str) and month else None
             period_end = f"{month}-31" if isinstance(month, str) and month else None
         category_ids = payload.get("category_ids")
+        display_names = merchant_display_names(self._store)
         if not category_ids:
             sequence = self._sequence()
             limit, marker, fingerprint = _pagination_parameters(
@@ -1061,6 +1092,8 @@ class FinanceApplicationService:
                 rows.append(
                     {
                         **item,
+                        **({"merchant_display_name": display_names[item["transaction_id"]]}
+                           if item["transaction_id"] in display_names else {}),
                         **({"export_id": item.get("export_id") or raw_source.get("export_id") or raw_source.get("import_batch_id")} if item.get("export_id") or raw_source.get("export_id") or raw_source.get("import_batch_id") else {}),
                         **({"section_id": item.get("section_id") or raw_source.get("section_id")} if item.get("section_id") or raw_source.get("section_id") else {}),
                         "category_code": (
@@ -1117,6 +1150,8 @@ class FinanceApplicationService:
             section_id = item.get("section_id") or raw_source.get("section_id")
             row = {
                     **item,
+                    **({"merchant_display_name": display_names[item["transaction_id"]]}
+                       if item["transaction_id"] in display_names else {}),
                     **({"export_id": export_id} if export_id else {}),
                     **({"section_id": section_id} if section_id else {}),
                     "category_code": (
@@ -1222,6 +1257,9 @@ class FinanceApplicationService:
             },
             "event_history": related_events,
         }
+        if provider := confirmed_provider_decisions(self._store).get(transaction_id):
+            data["merchant_display_name"] = provider["name"]
+            data["merchant_name_decision_id"] = provider["decision_id"]
         return self._envelope(data)
 
     def _accounts(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1372,6 +1410,10 @@ class FinanceApplicationService:
             direction=payload.get("direction"),
             import_month=payload.get("import_month"),
         )
+        display_names = merchant_display_names(self._store)
+        for row in rows:
+            if name := display_names.get(row["transaction_id"]):
+                row["merchant_display_name"] = name
         return self._envelope(
             {"account_id": account_id, "period": period, "transactions": rows},
             status="EMPTY" if not rows else "READY",
@@ -1480,8 +1522,28 @@ class FinanceApplicationService:
 
     def _review_inbox_uncached(self, payload: dict[str, Any]) -> dict[str, Any]:
         data = review_inbox(self._store)
+        rows = data["items"]
+        review_type = payload.get("review_type")
+        if review_type is not None:
+            if review_type not in REVIEW_TYPES:
+                raise ApplicationContractError("FINANCE_REVIEW_TYPE_INVALID")
+            rows = [row for row in rows if row["review_type"] == review_type]
+        account_id = payload.get("account_id")
+        if account_id is not None:
+            account_id = _require_identifier(payload, "account_id")
+            rows = [row for row in rows if account_id in row["account_ids"]]
+        if review_type is not None or account_id is not None:
+            data["total_open"] = len(rows)
+            data["items_by_type"] = {
+                kind: sum(1 for row in rows if row["review_type"] == kind)
+                for kind in REVIEW_TYPES
+            }
+            data["severity"] = {
+                severity: sum(1 for row in rows if row["severity"] == severity)
+                for severity in ("ERROR", "WARNING", "INFO")
+            }
         page, next_cursor, has_more, page_size = _paginate(
-            data["items"],
+            rows,
             query_name="GetReviewInbox",
             payload=payload,
             sequence=self._sequence(),
@@ -1911,6 +1973,10 @@ class FinanceApplicationService:
         }
         return summary
 
+    def _temporal_category_evaluation(self, payload: dict[str, Any]) -> dict[str, Any]:
+        month = _require_identifier(payload, "month")
+        return self._envelope(temporal_category_report(self._store, month))
+
     def _category_evaluation_thresholds(self, payload: dict[str, Any]) -> dict[str, Any]:
         summary = self._category_evaluation_summary(payload)
         summary["data"] = {
@@ -2019,6 +2085,27 @@ class FinanceApplicationService:
             summary,
             status="READY" if summary["active_entry_count"] else "EMPTY",
         )
+
+    def _local_suggestion_preview(self, payload: dict[str, Any]) -> dict[str, Any]:
+        period = _require_identifier(payload, "period")
+        return self._envelope(suggestion_run_preview(self._store, period))
+
+    def _local_suggestion_run(self, payload: dict[str, Any]) -> dict[str, Any]:
+        period = _require_identifier(payload, "period")
+        return self._envelope(latest_suggestion_run(self._store, period))
+
+    def _local_ai_jobs(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._envelope({"jobs": list_local_ai_jobs(self._store)})
+
+    def _pending_merchant_names(self, payload: dict[str, Any]) -> dict[str, Any]:
+        rows = pending_merchant_names(self._store, payload.get("period"))
+        return self._envelope({"suggestions": rows}, status="READY" if rows else "EMPTY")
+
+    def _provider_memory_report(self, payload: dict[str, Any]) -> dict[str, Any]:
+        period = _require_identifier(payload, "period")
+        if re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", period) is None:
+            raise ApplicationContractError("FINANCE_SUGGESTION_PERIOD_INVALID")
+        return self._envelope(provider_memory_report(self._store, period))
 
     def _execute_command(self, command_name: str, payload: dict[str, Any]) -> dict[str, Any]:
         required = COMMAND_REQUIRED_FIELDS.get(command_name, ())
@@ -2308,6 +2395,52 @@ class FinanceApplicationService:
                 self._local_model_service,
                 max_batch_size=int(payload.get("max_batch_size", 500)),
             )
+        elif command_name == "StartLocalSuggestionRun":
+            validate_suggestion_command(command_name, payload)
+            result = start_suggestion_run(self._store, self._local_model_service, payload["period"])
+        elif command_name == "StartLocalAIEvaluationJob":
+            validate_suggestion_command(command_name, payload)
+            result = start_evaluation_job(
+                self._store, self._local_model_service, holdout_month=payload.get("holdout_month"),
+            )
+        elif command_name == "AdvanceLocalAIJob":
+            validate_suggestion_command(command_name, payload)
+            result = advance_local_ai_job(
+                self._store, self._local_model_service, payload["job_id"], payload["processed"],
+            )
+        elif command_name == "ControlLocalAIJob":
+            validate_suggestion_command(command_name, payload)
+            result = control_local_ai_job(
+                self._store, self._local_model_service, payload["job_id"], payload["action"],
+            )
+        elif command_name == "AdvanceLocalSuggestionRun":
+            validate_suggestion_command(command_name, payload)
+            result = advance_suggestion_run(
+                self._store, self._local_model_service, payload["run_id"], payload["processed"],
+            )
+        elif command_name == "SetLocalSuggestionRunStatus":
+            validate_suggestion_command(command_name, payload)
+            result = set_suggestion_run_status(
+                self._store, self._local_model_service, payload["run_id"], payload["action"],
+            )
+        elif command_name == "DecideMerchantNameSuggestion":
+            validate_suggestion_command(command_name, payload)
+            result = decide_merchant_name(
+                self._store, payload["suggestion_id"], payload["action"], payload.get("name"),
+            )
+        elif command_name == "CorrectConfirmedMerchantName":
+            validate_suggestion_command(command_name, payload)
+            result = correct_confirmed_merchant_name(
+                self._store, payload["transaction_id"], payload["expected_decision_id"],
+                payload["name"],
+            )
+        elif command_name == "GenerateVisibleCategorySuggestions":
+            result = generate_visible_category_suggestions(
+                self._store,
+                self._local_model_service,
+                period=str(payload["period"]) if payload.get("period") else None,
+                max_batch_size=int(payload.get("max_batch_size", 100)),
+            )
         elif command_name == "PauseCategoryEvaluationRun":
             result = pause_category_evaluation_run(self._store, payload["run_id"])
         elif command_name == "ResumeCategoryEvaluationRun":
@@ -2318,12 +2451,15 @@ class FinanceApplicationService:
             result = cancel_category_evaluation_run(self._store, payload["run_id"])
         elif command_name == "ConfirmCategorySuggestion":
             result = confirm_category_suggestion(self._store, payload["suggestion_id"])
+            self._store.persist_snapshot()
         elif command_name == "CorrectCategorySuggestion":
             result = correct_category_suggestion(
                 self._store, payload["suggestion_id"], payload["selected_category"]
             )
+            self._store.persist_snapshot()
         elif command_name == "RejectCategorySuggestion":
             result = reject_category_suggestion(self._store, payload["suggestion_id"])
+            self._store.persist_snapshot()
         elif command_name == "CreateClassificationRuleFromSuggestion":
             result = create_classification_rule_from_suggestion(
                 self._store,
@@ -2371,6 +2507,14 @@ class FinanceApplicationService:
             "EnableCategoryShadowMode",
             "DisableCategoryShadowMode",
             "StartCategoryEvaluationRun",
+            "StartLocalSuggestionRun",
+            "StartLocalAIEvaluationJob",
+            "AdvanceLocalAIJob",
+            "ControlLocalAIJob",
+            "AdvanceLocalSuggestionRun",
+            "SetLocalSuggestionRunStatus",
+            "DecideMerchantNameSuggestion",
+            "CorrectConfirmedMerchantName",
         } else "UnsupportedCommand"
         try:
             result = self._execute_command(command_name, payload)

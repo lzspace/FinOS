@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from uuid import uuid4
 
@@ -233,6 +235,117 @@ class DesktopImportEndToEndTests(unittest.TestCase):
 
     def query(self, name: str, payload: dict[str, object] | None = None) -> dict[str, object]:
         return self.call("query", {"name": name, "payload": payload or {}})
+
+    def test_local_name_and_category_run_survives_worker_restart(self) -> None:
+        root = Path(self.temporary.name)
+        executable = root / "synthetic-llama"
+        executable.write_text(
+            """#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\n' 'llama.cpp b11794-f84909536'
+else
+  case "$*" in
+    *'merchant_name'*) printf '%s\n' '{"merchant_name":"Beispielmarkt"}' ;;
+    *'category_code'*) printf '%s\n' '{"category_code":"FOOD_GROCERIES","raw_confidence":0.9,"alternatives":[],"reason_codes":["MERCHANT_SEMANTICS"]}' ;;
+    *) printf '%s\n' '{"status":"READY"}' ;;
+  esac
+fi
+""",
+            encoding="utf-8",
+        )
+        executable.chmod(0o700)
+        model = root / "synthetic.gguf"
+        model.write_bytes(b"GGUFsynthetic-for-suggestion-run")
+        manifest = root / "model-manifest.json"
+        manifest.write_text(json.dumps({
+            "model_id": "synthetic-model", "model_version": "1.0.0", "format": "GGUF",
+            "runtime": "llama.cpp", "purpose": ["CATEGORY_SUGGESTION"],
+            "sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
+        }), encoding="utf-8")
+        self.command("RegisterLocalAIRuntime", {"runtime_path": str(executable)})
+        self.command("RegisterLocalModel", {
+            "model_path": str(model), "manifest_path": str(manifest),
+        })
+        source = root / "synthetic-transactions.csv"
+        source.write_text(
+            "booking_date,value_date,amount,currency,counterparty,description\n"
+            "2026-07-01,2026-07-01,-15.00,EUR,BEISPIELMARKT FILIALE 0042,Kartenzahlung\n",
+            encoding="utf-8",
+        )
+        self.command("ImportTransactions", {"account_id": "acc_synthetic", "source_file_path": str(source)})
+        run = self.command("StartLocalSuggestionRun", {"period": "2026-07"})["result"]
+        first = self.command("AdvanceLocalAIJob", {
+            "job_id": run["run_id"], "processed": 0,
+        })["result"]
+        self.assertEqual((first["processed"], first["category_generated"]), (1, 1))
+
+        assert self.process and self.process.stdin and self.process.stdout
+        if os.environ.get("FINANCE_E2E_WORKER"):
+            self.stop()
+        else:
+            self.process.kill()
+            self.process.wait(timeout=10)
+            self.process.stdin.close()
+            self.process.stdout.close()
+            self.process = None
+        self.start()
+        status = self.query("GetLocalModelStatus")["data"]
+        deadline = time.monotonic() + 5
+        while status["status"] != "READY":
+            if status["status"] == "AI_UNAVAILABLE" or time.monotonic() >= deadline:
+                self.fail(f"Synthetic local model is not ready after restart: {status['error_code']}")
+            time.sleep(0.05)
+            status = self.query("GetLocalModelStatus")["data"]
+
+        restored = self.query("ListLocalAIJobs")["data"]["jobs"][0]
+        self.assertEqual(restored, first)
+        self.command("ControlLocalAIJob", {"job_id": run["run_id"], "action": "RESUME"})
+        completed = self.command("AdvanceLocalAIJob", {
+            "job_id": run["run_id"], "processed": restored["processed"],
+        })["result"]
+        self.assertEqual((completed["status"], completed["processed"]), ("COMPLETED", 2))
+        self.assertEqual((completed["category_generated"], completed["merchant_generated"]), (1, 1))
+        pending = self.query("ListPendingMerchantNameSuggestions", {"period": "2026-07"})["data"]["suggestions"]
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["suggested_name"], "Beispielmarkt")
+        self.command("DecideMerchantNameSuggestion", {
+            "suggestion_id": pending[0]["suggestion_id"], "action": "CONFIRM",
+        })
+        detail = self.query("GetTransactionDetails", {"transaction_id": pending[0]["transaction_id"]})["data"]
+        self.assertEqual(detail["merchant_display_name"], "Beispielmarkt")
+        self.assertEqual(detail["category_code"], "UNCLASSIFIED")
+        source = root / "synthetic-next-month.csv"
+        source.write_text(
+            "booking_date,value_date,amount,currency,counterparty,description\n"
+            "2026-08-02,2026-08-02,-19.00,EUR,BEISPIELMARKT KARTENZAHLUNG 1234,Kartenzahlung\n",
+            encoding="utf-8",
+        )
+        self.command("ImportTransactions", {"account_id": "acc_synthetic", "source_file_path": str(source)})
+        next_run = self.command("StartLocalSuggestionRun", {"period": "2026-08"})["result"]
+        while next_run["status"] == "RUNNING":
+            next_run = self.command("AdvanceLocalSuggestionRun", {
+                "run_id": next_run["run_id"], "processed": next_run["processed"],
+            })["result"]
+        next_rows = self.query("ListPendingMerchantNameSuggestions", {"period": "2026-08"})["data"]["suggestions"]
+        self.assertEqual((next_rows[0]["suggested_name"], next_rows[0]["source"]),
+                         ("Beispielmarkt", "MEMORY"))
+        report = self.query("GetProviderMemoryReport", {"period": "2026-08"})["data"]
+        self.assertEqual(report["llm_avoidance_rate"], 1)
+        self.assertEqual(report["sources"]["LLM"]["attempts"], 0)
+
+        self.command("ConfirmClassification", {
+            "transaction_id": next_rows[0]["transaction_id"], "category_code": "FOOD_GROCERIES",
+        })
+        self.command("EnableCategoryShadowMode", {})
+        evaluation = self.command("StartLocalAIEvaluationJob", {"holdout_month": "2026-08"})["result"]
+        self.assertEqual((evaluation["period"], evaluation["total"]), ("2026-08", 1))
+        evaluation = self.command("AdvanceLocalAIJob", {
+            "job_id": evaluation["run_id"], "processed": 0,
+        })["result"]
+        self.assertEqual(evaluation["status"], "COMPLETED")
+        temporal = self.query("GetTemporalCategoryEvaluation", {"month": "2026-08"})["data"]
+        self.assertEqual(temporal["cohorts"][0]["accuracy"], 1)
+        self.assertLess(temporal["cohorts"][0]["lower_bound"], 0.97)
 
     def test_full_import_reconciliation_relations_and_restart(self) -> None:
         runtime = self.call("runtime_status", {})

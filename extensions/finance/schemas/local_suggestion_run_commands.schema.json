@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-os.local/finance/schemas/local_suggestion_run_commands.schema.json",
+  "title": "Local suggestion commands",
+  "$defs": {
+    "StartLocalAIEvaluationJob": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "holdout_month": { "type": "string", "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$" }
+      }
+    },
+    "AdvanceLocalAIJob": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id", "processed"],
+      "properties": {
+        "job_id": { "type": "string", "pattern": "^(lsr|cer)_[a-f0-9]{32}$" },
+        "processed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ControlLocalAIJob": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id", "action"],
+      "properties": {
+        "job_id": { "type": "string", "pattern": "^(lsr|cer)_[a-f0-9]{32}$" },
+        "action": { "enum": ["PAUSE", "RESUME", "CANCEL", "DISMISS", "RETRY"] }
+      }
+    },
+    "StartLocalSuggestionRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["period"],
+      "properties": { "period": { "type": "string", "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$" } }
+    },
+    "AdvanceLocalSuggestionRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "processed"],
+      "properties": {
+        "run_id": { "type": "string", "pattern": "^lsr_[a-f0-9]{32}$" },
+        "processed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SetLocalSuggestionRunStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "action"],
+      "properties": {
+        "run_id": { "type": "string", "pattern": "^lsr_[a-f0-9]{32}$" },
+        "action": { "enum": ["PAUSE", "RESUME", "CANCEL"] }
+      }
+    },
+    "CorrectConfirmedMerchantName": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["transaction_id", "expected_decision_id", "name"],
+      "properties": {
+        "transaction_id": { "type": "string", "minLength": 1 },
+        "expected_decision_id": { "type": "string", "pattern": "^evt_[a-f0-9]{32}$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 }
+      }
+    },
+    "DecideMerchantNameSuggestion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["suggestion_id", "action"],
+      "properties": {
+        "suggestion_id": { "type": "string", "pattern": "^mns_[a-f0-9]{32}$" },
+        "action": { "enum": ["CONFIRM", "CORRECT", "REJECT"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 }
+      },
+      "if": { "properties": { "action": { "const": "CORRECT" } } },
+      "then": { "required": ["name"] },
+      "else": { "not": { "required": ["name"] } }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/StartLocalAIEvaluationJob" },
+    { "$ref": "#/$defs/AdvanceLocalAIJob" },
+    { "$ref": "#/$defs/ControlLocalAIJob" },
+    { "$ref": "#/$defs/StartLocalSuggestionRun" },
+    { "$ref": "#/$defs/AdvanceLocalSuggestionRun" },
+    { "$ref": "#/$defs/SetLocalSuggestionRunStatus" },
+    { "$ref": "#/$defs/CorrectConfirmedMerchantName" },
+    { "$ref": "#/$defs/DecideMerchantNameSuggestion" }
+  ]
+}

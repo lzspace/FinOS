@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-os.local/finance/schemas/temporal_category_prediction_scored.event.schema.json",
+  "title": "Temporal category holdout observation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "event_id", "event_type", "aggregate_type", "aggregate_id", "aggregate_version", "occurred_at", "correlation_id", "causation_id", "payload"],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "event_id": { "type": "string", "pattern": "^evt_[a-f0-9]{32}$" },
+    "event_type": { "const": "TemporalCategoryPredictionScored" },
+    "aggregate_type": { "const": "TemporalCategoryEvaluation" },
+    "aggregate_id": { "type": "string", "pattern": "^tce_[a-f0-9]{32}$" },
+    "aggregate_version": { "const": 1 },
+    "occurred_at": { "type": "string", "format": "date-time" },
+    "correlation_id": { "type": "string" },
+    "causation_id": { "type": "string" },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "transaction_id", "reference_event_id", "correct", "raw_confidence", "retrieved_example_count", "memory_snapshot_version"],
+      "properties": {
+        "run_id": { "type": "string", "pattern": "^cer_[a-f0-9]{32}$" },
+        "transaction_id": { "type": "string", "minLength": 1 },
+        "reference_event_id": { "type": "string", "pattern": "^evt_[a-f0-9]{32}$" },
+        "correct": { "type": "boolean" },
+        "raw_confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "retrieved_example_count": { "type": "integer", "minimum": 0, "maximum": 5 },
+        "memory_snapshot_version": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      }
+    }
+  }
+}

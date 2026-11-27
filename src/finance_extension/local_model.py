@@ -88,6 +88,11 @@ reason-codes ::= "[" ws reason-code (ws "," ws reason-code)* ws "]"
     + _JSON_PRIMITIVES_GBNF
 ).strip()
 
+MERCHANT_NAME_GBNF = (
+    r'root ::= "{" ws "\"merchant_name\":" ws (string | null) ws "}"' + "\n"
+    + _JSON_PRIMITIVES_GBNF
+)
+
 
 class LocalModelError(ValueError):
     """Safe error containing a stable code and no model input or output."""
@@ -515,13 +520,18 @@ class LlamaCppProvider:
     def infer_structured(self, request: StructuredInferenceRequest) -> dict[str, Any]:
         if not self._started:
             raise LocalModelError("LOCAL_MODEL_NOT_READY")
-        if request.purpose not in self.manifest.purpose:
+        manifest_purpose = (
+            "CATEGORY_SUGGESTION" if request.purpose == "MERCHANT_NAME_SUGGESTION"
+            else request.purpose
+        )
+        if manifest_purpose not in self.manifest.purpose:
             raise LocalModelError("LOCAL_MODEL_PURPOSE_DENIED")
         if len(request.prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
             raise LocalModelError("LOCAL_MODEL_INPUT_TOO_LARGE")
         grammars = {
             "IMPORT_MAPPING": IMPORT_MAPPING_GBNF,
             "CATEGORY_SUGGESTION": CATEGORY_SUGGESTION_GBNF,
+            "MERCHANT_NAME_SUGGESTION": MERCHANT_NAME_GBNF,
         }
         grammar = grammars.get(request.purpose)
         if grammar is None:

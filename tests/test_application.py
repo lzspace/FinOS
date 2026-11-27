@@ -269,6 +269,21 @@ class ApplicationServiceTests(unittest.TestCase):
         self.assertGreater(first["data"]["items_by_type"]["CATEGORY"], 0)
         self._validate(first, "review_inbox.response.schema.json")
 
+        category_only = self.application.query(
+            "GetReviewInbox", {"review_type": "CATEGORY", "limit": 200}
+        )
+        self.assertEqual(
+            category_only["data"]["total_open"],
+            first["data"]["items_by_type"]["CATEGORY"],
+        )
+        self.assertTrue(
+            all(
+                item["review_type"] == "CATEGORY"
+                for item in category_only["data"]["items"]
+            )
+        )
+        self._validate(category_only, "review_inbox.response.schema.json")
+
         transaction_id = next(
             item["entity_id"]
             for item in first["data"]["items"]

@@ -61,6 +61,16 @@ const EVENT_LABELS: Record<string, EventLabel> = {
     description: "Die archivierte Kategorie steht wieder für neue Zuordnungen zur Verfügung.",
     category: "OTHER",
   },
+  MerchantNameSuggested: {
+    title: "Anbietername vorgeschlagen",
+    description: "Das lokale Modell hat aus den Bankangaben einen Anzeigenamen vorgeschlagen.",
+    category: "OTHER",
+  },
+  MerchantNameSuggestionDecided: {
+    title: "Namensvorschlag geprüft",
+    description: "Die Entscheidung zum Anzeigenamen wurde dokumentiert.",
+    category: "OTHER",
+  },
   // Datei und Abschnitte
   ImportFileAnalyzed: {
     title: "Datei lokal analysiert",

@@ -4,7 +4,7 @@ mod protocol;
 mod python_client;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use file_registry::{FileRegistry, SelectedImportFile};
 use path_policy::{PathPolicy, DEFAULT_MAX_IMPORT_BYTES};
@@ -37,7 +37,7 @@ const INITIALIZATION_SCRIPT: &str = r#"
 struct DesktopState {
     files: Mutex<FileRegistry>,
     path_policy: PathPolicy,
-    application: Mutex<PythonClient>,
+    application: Arc<Mutex<PythonClient>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -223,14 +223,19 @@ async fn select_registered_file(
 }
 
 #[tauri::command]
-fn finance_invoke(
+async fn finance_invoke(
     request_id: String,
     operation: String,
     mut payload: Value,
-    state: tauri::State<'_, DesktopState>,
-) -> ResponseEnvelope {
+    app: tauri::AppHandle,
+) -> Result<ResponseEnvelope, HostError> {
+    let state = app.state::<DesktopState>();
     if operation != "query" && operation != "command" {
-        return ResponseEnvelope::error(request_id, operation, "DESKTOP_OPERATION_FAILED");
+        return Ok(ResponseEnvelope::error(
+            request_id,
+            operation,
+            "DESKTOP_OPERATION_FAILED",
+        ));
     }
 
     if operation == "command" {
@@ -244,20 +249,36 @@ fn finance_invoke(
                 resolve_runtime_reference(&mut payload, &mut registry)
             });
         if let Err(error) = resolved {
-            return ResponseEnvelope::error(request_id, operation, &error.to_string());
+            return Ok(ResponseEnvelope::error(
+                request_id,
+                operation,
+                &error.to_string(),
+            ));
         }
     }
 
-    let mut application = match state.application.lock() {
-        Ok(application) => application,
-        Err(_) => {
-            return ResponseEnvelope::error(request_id, operation, "DESKTOP_WORKER_UNAVAILABLE")
-        }
-    };
-    match application.send(&request_id, &operation, payload) {
-        Ok(response) => response,
-        Err(error) => ResponseEnvelope::error(request_id, operation, &error.to_string()),
-    }
+    // Python and local-model inference are intentionally blocking. Keep them
+    // away from the macOS webview/event-loop thread so longer local AI runs do
+    // not make the desktop window appear frozen.
+    let application = Arc::clone(&state.application);
+    let worker_request_id = request_id.clone();
+    let worker_operation = operation.clone();
+    Ok(
+        match tauri::async_runtime::spawn_blocking(move || {
+            let mut application = application
+                .lock()
+                .map_err(|_| HostError::SafeCode("DESKTOP_WORKER_UNAVAILABLE".into()))?;
+            application
+                .send(&worker_request_id, &worker_operation, payload)
+                .map_err(HostError::from)
+        })
+        .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => ResponseEnvelope::error(request_id, operation, &error.to_string()),
+            Err(_) => ResponseEnvelope::error(request_id, operation, "DESKTOP_WORKER_UNAVAILABLE"),
+        },
+    )
 }
 
 fn resolve_runtime_reference(
@@ -533,7 +554,7 @@ pub fn run() {
             app.manage(DesktopState {
                 files: Mutex::new(FileRegistry::default()),
                 path_policy: PathPolicy::new(repository_root(), store_root, max_bytes),
-                application: Mutex::new(application),
+                application: Arc::new(Mutex::new(application)),
             });
 
             let window_config = app

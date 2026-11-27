@@ -64,6 +64,11 @@ const supportedCommands = new Set([
   "EnableCategoryShadowMode", "DisableCategoryShadowMode",
   "StartCategoryEvaluationRun", "PauseCategoryEvaluationRun",
   "ResumeCategoryEvaluationRun", "CancelCategoryEvaluationRun",
+  "GenerateVisibleCategorySuggestions",
+  "StartLocalSuggestionRun", "AdvanceLocalSuggestionRun", "SetLocalSuggestionRunStatus",
+  "StartLocalAIEvaluationJob", "AdvanceLocalAIJob", "ControlLocalAIJob",
+  "DecideMerchantNameSuggestion",
+  "CorrectConfirmedMerchantName",
   "ConfirmCategorySuggestion", "CorrectCategorySuggestion",
   "RejectCategorySuggestion", "CreateClassificationRuleFromSuggestion",
 ]);
@@ -97,6 +102,7 @@ function queryKey(name: string, payload: Record<string, unknown>): string {
 }
 
 function queryGroup(name: string): string {
+  if (/LocalSuggestionRun|LocalAIJob|MerchantName|ProviderMemory/.test(name)) return "SUGGESTIONS";
   if (/Category|Classification/.test(name)) return "CATEGORY";
   if (/Transaction/.test(name)) return "TRANSACTIONS";
   if (/Account|Balance|Position|Liquidity|NetWorth|Asset|Liabilit/.test(name)) return "ACCOUNT";
@@ -109,6 +115,9 @@ function queryGroup(name: string): string {
 }
 
 function invalidationGroups(command: string): Set<string> {
+  if (/LocalSuggestionRun|LocalAI(?:Evaluation)?Job|MerchantName/.test(command)) {
+    return new Set(["SUGGESTIONS", "CATEGORY", "TRANSACTIONS", "REVIEW", "DASHBOARD"]);
+  }
   if (/Category|Classification/.test(command)) return new Set(["CATEGORY", "TRANSACTIONS", "REVIEW", "DASHBOARD"]);
   if (/Import|Opening|Closing|Reconcile|Funding|Duplicate|Transfer|Refund/.test(command)) return new Set(["IMPORT", "TRANSACTIONS", "ACCOUNT", "REVIEW", "DASHBOARD"]);
   if (/Account|Balance|Position|Asset|Liability/.test(command)) return new Set(["ACCOUNT", "REVIEW", "DASHBOARD"]);
@@ -263,6 +272,15 @@ function userMessage(code: string): string {
     CATEGORY_SUGGESTION_CATEGORY_INVALID: "Die gewählte Kategorie ist für diese Transaktion nicht zulässig.",
     CATEGORY_SUGGESTION_DECISION_REQUIRED: "Erst nach einer Bestätigung oder Korrektur kann eine Regel erstellt werden.",
     CATEGORY_SUGGESTION_RULE_VALUE_MISSING: "Für diese Transaktion kann keine passende Regel erstellt werden.",
+    CATEGORY_SUGGESTION_PERIOD_INVALID: "Der gewählte Monat ist ungültig.",
+    CATEGORY_SUGGESTION_BATCH_SIZE_INVALID: "Für einen Durchlauf können höchstens 500 Vorschläge angefordert werden.",
+    FINANCE_SUGGESTION_RUN_MODEL_CHANGED: "Dieser Lauf gehört zu einer anderen Modellversion. Aktiviere das passende Modell oder brich den Lauf ab.",
+    FINANCE_TEMPORAL_HOLDOUT_EMPTY: "In diesem Prüfmonat liegen keine geeigneten, unabhängig bestätigten Standardkategorien vor.",
+    FINANCE_TEMPORAL_MEMORY_CHANGED: "Der gespeicherte Memory-Stand passt nicht mehr zu diesem Prüflauf. Starte eine neue Prüfung.",
+    FINANCE_MERCHANT_NAME_INVALID: "Gib einen Anbieternamen mit höchstens 100 Zeichen ein.",
+    FINANCE_MERCHANT_SUGGESTION_ALREADY_DECIDED: "Dieser Namensvorschlag wurde bereits geprüft.",
+    FINANCE_MERCHANT_SUGGESTION_STALE: "Dieser Namensvorschlag gehört zu einer älteren Version der Buchung.",
+    FINANCE_MERCHANT_NAME_DECISION_CHANGED: "Der gespeicherte Anbietername wurde inzwischen geändert. Öffne die Buchung erneut.",
     CATEGORY_TRANSACTION_ALREADY_CLASSIFIED: "Die Transaktion ist bereits durch eine vorrangige Entscheidung kategorisiert.",
     QUERY_CURSOR_INVALID: "Diese Listenseite kann nicht fortgesetzt werden. Bitte lade die Liste neu.",
     QUERY_CURSOR_STALE: "Die Daten haben sich geändert. Die Liste wird ab der ersten Seite neu geladen.",

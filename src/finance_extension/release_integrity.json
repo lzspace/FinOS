@@ -31,8 +31,8 @@
       "category_events.schema.json": "cd2893aebb36af28afdfe4fd4dd9385ab1a0a629d92d07925a72e441877d8edf",
       "category_list.response.schema.json": "88341af569d9ff603a0ed921c20fc13549a6ae37822d183459a32c5531223ab3",
       "category_shadow.response.schema.json": "023b85f9bb41c778d8e7fc81cec40d006b5d18462a5a29240da567294b0e8644",
-      "category_shadow_commands.schema.json": "7f938817328b50b02563595c9b8686c737c75d90f75f10436bdc03eb8f7d97bf",
-      "category_shadow_events.schema.json": "f3859308966181fe4f947e3c0bf787a3d63ca79babb801c715f4df603a1e8b52",
+      "category_shadow_commands.schema.json": "d06f61abfdb1647a9b295d7f832a2ef85531b7aac2040b9c968ad9ef81018897",
+      "category_shadow_events.schema.json": "cbdf5cf5cbbed359f10c377e357721ef17266e17c7f6b4b1f7bdb22c1efab9cd",
       "classification_events.schema.json": "a0b4430e24826adbfa25027c8d88e6896f057627f72a3d1b33e9178b4403f9bf",
       "classification_memory_events.schema.json": "4e056255643a4fb7ef44100989994181a2661867e2cbf0531eb949d49f1bbb31",
       "closing_balance_recorded.event.schema.json": "02daf60bda738a980a8064ebf01167a4f0ab32698629252b1598c1528bcfc1a2",
@@ -82,6 +82,8 @@
       "key_status.response.schema.json": "d8c1680069c06e97d9a04c7a1487a106f8d7df978abd92f1e518ce2148e6945a",
       "liability_overview.response.schema.json": "24a93ef8631607546465faf470af7ad2176ba58680be2f901b5de1c75cc42598",
       "liquidity_overview.response.schema.json": "ab5c253718580ca7b696d9754bc8b6f9020df0892afff8e7ea1a49b9a97ffd43",
+      "local_suggestion_run_commands.schema.json": "06a19a4140af9270979fd237cc2209c9602711574bf2d24a6c3e7084ae6b98f4",
+      "local_suggestion_run_events.schema.json": "198bde28796c6afd25aeb3ed1890c600162c105a4c00ff81a85edd2a1747ff76",
       "map_import_sections.command.schema.json": "b063153e77c9f58f6516713c35da3817079ecba67b90779d6c7cf6933fbe912d",
       "migration_status.response.schema.json": "825dc59d7b47d9d69a9af72e567402e5fe021d388242631da5d0e427e472539e",
       "monthly_workspace_status.response.schema.json": "e4eaaaa0cbad08bb061e920705981a449aab4460ee7f4a77f052e4b0a50e7433",
@@ -114,18 +116,19 @@
       "security_transaction_normalized.event.schema.json": "751ae0bb11f9a979650670f562f25d7cb23f30fbb2ccd5b5884ef23f0daabeba",
       "startup_status.response.schema.json": "89610a3d838f3d3114ccbe93daba1b7b090ca3e5390e3719b8b97c750fca3526",
       "store_integrity.response.schema.json": "d7ac68ae36d882e81ff5ecedb1e382b5ab5089b8606185ff60107ecfe3d13166",
+      "temporal_category_prediction_scored.event.schema.json": "1f8521a4b8e6092d9dc3bd13ec74fdd91bbe0872a6bcd2be62a396d3b22a2925",
       "transaction_detail.response.schema.json": "9dc7c50261542be07c1f12182d6487f770977954db7ee659a962540ec5e4efb9",
       "transaction_list.response.schema.json": "8890f1ca321797367197faa00a19cc3a7ae4c8f8b98ce358fbda7855284d9532",
       "vertical_slice_events.schema.json": "091ea19d244cd66f3702303465a59d8a64b9f2a9732fe78390273e0c0fc79227"
     },
-    "sha256": "9d1af3293f0e5464c46c72a6542a5388ad2d0eaa683e5e111878a03138681a3c"
+    "sha256": "b91c663b5ecf4edeeb21bcb629a2c7da84de4a08f9451708d21ba01bdea54f05"
   },
   "ui_bundle": {
     "files": {
-      "assets/index-Bh5hphwq.css": "20cfeb6d29b9f9e3d6f094434ce73f4e06587daca2b0b27b4c585bd4a33953ff",
-      "assets/index-DDOyYEWu.js": "4ae49a4f46cf29cbbaab18cc7b36557ffea1a3036faf51f596d79de7d241e800",
-      "index.html": "5a368f37f2b4e2aa135206b27a2cb34372588856a96c51e4af67ab7f2f612f44"
+      "assets/index-7glqHGLN.js": "f4f48d776d47c8aa9beb4e9bafda5ee63d92067948a343ed89e8dd5438aca7d1",
+      "assets/index-C7qrKMzJ.css": "5930e22b603dd119ec0f0fc75f3be018996d9dfa88dcc55a0f8bbaa545d3251f",
+      "index.html": "4cac52fe33f0f4fc2a03e6cb2c33a0621458b9f006c361bfc844fa866312fc3e"
     },
-    "sha256": "d3a0655113fd6602017beac92e2d67518ea3d5155fc6c81c1a668cb2b21e2aa0"
+    "sha256": "4ef4093afe8751b5483519beb453ac7408d9c0a321a722935783eb7b3ec9269c"
   }
 }

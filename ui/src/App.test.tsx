@@ -1,12 +1,19 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App, CriticalState, DesktopBridgeUnavailableState, DesktopServiceErrorState, effectiveAccountOverviewStatus, localRuntimeSummary, normalizeCategory } from "./App";
 import { mockQuery } from "./mockData";
 import { statusLabel } from "./statusLabels";
 
-afterEach(cleanup);
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-10-23T12:00:00+02:00"));
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
-async function openWorkspaceTab(name: "Aufgaben" | "Buchungen" | "Kategorien & Regeln") {
+async function openWorkspaceTab(name: "Aufgaben" | "Buchungen" | "Kategorieübersicht" | "Kategorien" | "AI-Vorschläge" | "Regeln") {
   const primaryNavigation = await screen.findByRole("navigation", { name: "Hauptnavigation" });
   fireEvent.click(within(primaryNavigation).getByRole("button", { name: /Arbeitsbereich/ }));
   const workspaceNavigation = await screen.findByRole("navigation", { name: "Bereiche des Arbeitsbereichs" });
@@ -95,6 +102,16 @@ describe("Finance UI contract", () => {
     expect(await screen.findByRole("dialog", { name: "Markthalle Süd" })).toBeInTheDocument();
   });
 
+  it("loads AI review rows independently from the paginated all-items page", async () => {
+    render(<App />);
+    await openWorkspaceTab("Aufgaben");
+
+    fireEvent.click(screen.getByRole("button", { name: /AI-Vorschläge.*1/ }));
+
+    expect((await screen.findAllByText("AI-Vorschlag für Café Morgen")).length).toBeGreaterThan(0);
+    expect(screen.getByRole("heading", { name: "Offene Aufgaben bearbeiten" })).toBeInTheDocument();
+  });
+
   it("integrates the workspace and actionable months into the dashboard", async () => {
     render(<App />);
 
@@ -147,7 +164,7 @@ describe("Finance UI contract", () => {
     window.__FINANCE_IPC__ = { ...original, invoke };
     render(<App />);
 
-    await openWorkspaceTab("Kategorien & Regeln");
+    await openWorkspaceTab("Kategorieübersicht");
     await screen.findByRole("heading", { name: "Ausgaben nach Kategorien" });
     const initialQueries = invoke.mock.calls.map((call) => String(call[2].name));
     expect(initialQueries).toContain("GetCategoryBreakdown");
@@ -156,9 +173,11 @@ describe("Finance UI contract", () => {
     expect(initialQueries).not.toContain("ListClassificationRules");
     expect(initialQueries).not.toContain("ListCategories");
 
-    fireEvent.click(screen.getByRole("tab", { name: /Vorschläge/ }));
+    await openWorkspaceTab("AI-Vorschläge");
     await waitFor(() => expect(invoke.mock.calls.map((call) => String(call[2].name)))
       .toContain("ListPendingCategorySuggestions"));
+    expect(screen.getAllByRole("navigation", { name: "Bereiche des Arbeitsbereichs" })).toHaveLength(1);
+    expect(screen.queryByRole("tablist", { name: "Kategorien" })).not.toBeInTheDocument();
     window.__FINANCE_IPC__ = original;
   });
 
@@ -263,9 +282,7 @@ describe("Finance UI contract", () => {
 
   it("shows local category suggestions as an explicit review queue without auto-accept", async () => {
     render(<App />);
-    await openWorkspaceTab("Kategorien & Regeln");
-    expect(await screen.findByText("AI-Vorschläge offen")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: /Vorschläge/ }));
+    await openWorkspaceTab("AI-Vorschläge");
     expect(await screen.findByRole("heading", { name: "AI-Kategorievorschläge prüfen" })).toBeInTheDocument();
     expect(screen.getByText(/kein Auto-Accept/i)).toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "Bestätigen" })).toHaveLength(2);
@@ -274,10 +291,200 @@ describe("Finance UI contract", () => {
     expect(screen.queryByText(/Wahrscheinlichkeit, dass es richtig ist/i)).not.toBeInTheDocument();
   });
 
+  it("shows actual progress and drives a local suggestion run for the selected month", async () => {
+    const original = window.__FINANCE_IPC__!;
+    let finishGeneration!: () => void;
+    const generationGate = new Promise<void>((resolve) => { finishGeneration = resolve; });
+    const run = {
+      run_id: "lsr_synthetic", kind: "SUGGESTIONS", period: "2026-10", status: "RUNNING", total: 2, processed: 0,
+      transaction_count: 1, category_generated: 0, merchant_generated: 0, failed: 0, skipped: 0,
+    };
+    const invoke = vi.fn(async (requestId: string, operation: "query" | "command", request: Record<string, unknown>) => {
+      if (operation === "query" && request.name === "GetLocalModelStatus") {
+        const response = await original.invoke(requestId, operation, request);
+        return { ...response, result: { ...(response.result as object), data: { status: "READY", available: true, category_suggestions: true } } };
+      }
+      if (operation === "query" && request.name === "PreviewLocalSuggestionRun") {
+        const response = await original.invoke(requestId, operation, request);
+        return { ...response, result: { ...(response.result as object), data: { transaction_count: 1, category_count: 1, merchant_count: 1 } } };
+      }
+      if (operation === "command" && ["StartLocalSuggestionRun", "AdvanceLocalAIJob"].includes(String(request.name))) {
+        const start = request.name === "StartLocalSuggestionRun";
+        const processed = Number((request.payload as { processed?: number }).processed ?? 0);
+        if (!start && processed === 0) await generationGate;
+        const next = start ? run : {
+          ...run, status: processed === 1 ? "COMPLETED" : "RUNNING",
+          processed: processed + 1, category_generated: 1, merchant_generated: processed,
+        };
+        return {
+          request_id: requestId,
+          operation,
+          contract_version: "1.3.0",
+          status: "OK" as const,
+          result: { schema_version: "1.0.0", status: "COMPLETED", result: next },
+        };
+      }
+      return original.invoke(requestId, operation, request);
+    });
+    window.__FINANCE_IPC__ = { ...original, invoke };
+    render(<App />);
+
+    await openWorkspaceTab("AI-Vorschläge");
+    const start = await screen.findByRole("button", { name: "Neue Vorschläge für Oktober 2026 erstellen" });
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+
+    expect(await screen.findByRole("progressbar", { name: "Fortschritt der AI-Vorschläge" })).toHaveAttribute("value", "0");
+    expect(screen.getByRole("button", { name: "Pausieren" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Übersicht" }));
+    const tile = await screen.findByRole("region", { name: "Lokale KI-Jobs" });
+    expect(within(tile).getByText("Läuft")).toBeInTheDocument();
+    expect(within(tile).getByText("0 von 2 Prüfungen")).toBeInTheDocument();
+    finishGeneration();
+    await waitFor(() => expect(tile).not.toBeInTheDocument());
+    fireEvent.click(screen.getByText("KI-Jobverlauf (1)"));
+    expect(screen.getByRole("button", { name: "Ergebnisse ansehen" })).toBeInTheDocument();
+    await openWorkspaceTab("AI-Vorschläge");
+    expect(await screen.findByText("1 Kategorien · 1 Anbieternamen · 0 Fehler · 0 übersprungen")).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar", { name: "Fortschritt der AI-Vorschläge" })).not.toBeInTheDocument();
+    expect(invoke.mock.calls.some((call) => call[1] === "command"
+      && call[2].name === "StartLocalSuggestionRun"
+      && (call[2].payload as Record<string, unknown>).period === "2026-10")).toBe(true);
+    window.__FINANCE_IPC__ = original;
+  });
+
+  it("dismisses cancelled jobs and starts a replacement from the dashboard", async () => {
+    const original = window.__FINANCE_IPC__!;
+    const cancelled = {
+      kind: "SUGGESTIONS", period: "2026-09", status: "CANCELLED", total: 5, processed: 2,
+      skipped: 0, failed: 0, category_generated: 1, merchant_generated: 1,
+    };
+    const created = { ...cancelled, kind: "EVALUATION", period: null, run_id: "cer_retry", status: "RUNNING", total: 3, processed: 0 };
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    const invoke = vi.fn(async (requestId: string, operation: "query" | "command", request: Record<string, unknown>) => {
+      if (request.name === "ListLocalAIJobs") {
+        const response = await original.invoke(requestId, operation, request);
+        return { ...response, result: { ...(response.result as object), data: { jobs: [
+          { ...cancelled, run_id: "lsr_dismiss" },
+          { ...cancelled, kind: "EVALUATION", period: null, run_id: "cer_cancelled" },
+        ] } } };
+      }
+      const respond = (result: unknown) => ({
+        request_id: requestId, operation, contract_version: "1.3.0", status: "OK" as const,
+        result: { schema_version: "1.0.0", status: "COMPLETED", result },
+      });
+      if (request.name === "ControlLocalAIJob") {
+        const payload = request.payload as { action: string; job_id: string };
+        return respond({ dismissed_id: payload.job_id, job: payload.action === "RETRY" ? created : null });
+      }
+      if (request.name === "AdvanceLocalAIJob") {
+        await gate;
+        return respond({ ...created, status: "COMPLETED", processed: 3 });
+      }
+      return original.invoke(requestId, operation, request);
+    });
+    window.__FINANCE_IPC__ = { ...original, invoke };
+    render(<App />);
+    fireEvent.click(await screen.findByText("KI-Jobverlauf (2)"));
+    expect(screen.queryByRole("region", { name: "Lokale KI-Jobs" })).not.toBeInTheDocument();
+    const old = screen.getByText("AI-Vorschläge · September 2026").closest("li")!;
+    fireEvent.click(within(old).getByRole("button", { name: "Entfernen" }));
+    await waitFor(() => expect(old).not.toBeInTheDocument());
+    const cancelledEvaluation = screen.getByText("Historische Kategorie-Evaluation").closest("li")!;
+    fireEvent.click(within(cancelledEvaluation).getByRole("button", { name: "Erneut anstoßen" }));
+    const tile = await screen.findByRole("region", { name: "Lokale KI-Jobs" });
+    expect(within(tile).getByText("Läuft")).toBeInTheDocument();
+    expect(within(tile).getByText("0 von 3 Prüfungen")).toBeInTheDocument();
+    finish();
+    await waitFor(() => expect(tile).not.toBeInTheDocument());
+    window.__FINANCE_IPC__ = original;
+  });
+
+  it("shows saved progress and expands additional jobs without changing their state", async () => {
+    const original = window.__FINANCE_IPC__!;
+    const job = {
+      kind: "SUGGESTIONS", period: "2026-08", status: "INTERRUPTED", total: 94, processed: 49,
+      skipped: 0, failed: 0, category_generated: 49, merchant_generated: 0,
+    };
+    const invoke = vi.fn(async (requestId: string, operation: "query" | "command", request: Record<string, unknown>) => {
+      const response = await original.invoke(requestId, operation, request);
+      if (request.name !== "ListLocalAIJobs") return response;
+      return { ...response, result: { ...(response.result as object), data: { jobs: [
+        { ...job, run_id: "lsr_interrupted" },
+        { ...job, run_id: "lsr_paused", period: "2026-09", status: "PAUSED" },
+        { ...job, run_id: "lsr_failed", period: "2026-07", status: "COMPLETED", total: 1, processed: 1, failed: 1 },
+      ] } } };
+    });
+    window.__FINANCE_IPC__ = { ...original, invoke };
+    render(<App />);
+    const tile = await screen.findByRole("region", { name: "Lokale KI-Jobs" });
+    expect(within(tile).getByText("Unterbrochen")).toBeInTheDocument();
+    expect(within(tile).getByText("Fortschritt gespeichert")).toBeInTheDocument();
+    expect(within(tile).getByText("49 von 94 Prüfungen")).toBeInTheDocument();
+    expect(within(tile).getByText("52 %")).toBeInTheDocument();
+    expect(within(tile).getByRole("progressbar")).toHaveAttribute("value", "49");
+    expect(within(tile).getByRole("button", { name: "Fortsetzen" })).toHaveClass("primary");
+    expect(within(tile).queryByText("Pausiert")).not.toBeInTheDocument();
+    const expand = within(tile).getByRole("button", { name: "Weitere Jobs anzeigen (1)" });
+    fireEvent.click(expand);
+    expect(expand).toHaveAttribute("aria-expanded", "true");
+    expect(within(tile).getByText("Pausiert")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("KI-Jobverlauf (1)"));
+    expect(screen.getByText("Fehlgeschlagen")).toBeInTheDocument();
+    expect(screen.getByText("1 von 1 Prüfungen fehlgeschlagen.")).toBeInTheDocument();
+    expect(invoke.mock.calls.every((call) => call[1] !== "command")).toBe(true);
+    window.__FINANCE_IPC__ = original;
+  });
+
+  it("shows separate local provider metrics for the selected month in settings", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Einstellungen" }));
+    expect(await screen.findByRole("heading", { name: "Provider Memory" })).toBeInTheDocument();
+    expect(await screen.findByText("Memory-Trefferquote")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Monat der Anbietererkennung" })).toHaveValue("2026-10");
+    expect(screen.getByRole("rowheader", { name: "Provider Memory" })).toBeInTheDocument();
+    expect(screen.getByRole("rowheader", { name: "Lokales Modell" })).toBeInTheDocument();
+  });
+
+  it("corrects a merchant name independently and shows the bank counterparty", async () => {
+    const original = window.__FINANCE_IPC__!;
+    let decided = false;
+    const invoke = vi.fn(async (requestId: string, operation: "query" | "command", request: Record<string, unknown>) => {
+      const response = await original.invoke(requestId, operation, request);
+      if (operation === "command" && request.name === "DecideMerchantNameSuggestion") decided = true;
+      if (operation === "query" && request.name === "ListPendingMerchantNameSuggestions") {
+        const suggestions = decided ? [] : [{
+          suggestion_id: "mns_synthetic", suggested_name: "Markt Beispiel",
+          bank_counterparty: "ZAHLUNG MARKT BEISPIEL 007", booking_date: "2026-10-02",
+          source: "MEMORY",
+        }];
+        return { ...response, result: { ...(response.result as object), data: { suggestions } } };
+      }
+      return response;
+    });
+    window.__FINANCE_IPC__ = { ...original, invoke };
+    render(<App />);
+    await openWorkspaceTab("AI-Vorschläge");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Anbieternamen" }));
+    const input = await screen.findByRole("textbox", { name: "Anbietername" });
+    expect(screen.getByText("ZAHLUNG MARKT BEISPIEL 007")).toBeInTheDocument();
+    expect(screen.getByText(/2026-10-02 · Provider Memory/)).toBeInTheDocument();
+    expect(input).toHaveValue("Markt Beispiel");
+    fireEvent.change(input, { target: { value: "Beispielmarkt" } });
+    fireEvent.click(screen.getByRole("button", { name: "Korrigierten Namen übernehmen" }));
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Anbietername" })).not.toBeInTheDocument());
+    expect(invoke.mock.calls.filter((call) => call[1] === "command").map((call) => call[2]))
+      .toEqual([{ name: "DecideMerchantNameSuggestion", payload: {
+        suggestion_id: "mns_synthetic", action: "CORRECT", name: "Beispielmarkt",
+      } }]);
+    window.__FINANCE_IPC__ = original;
+  });
+
   it("shows all open AI suggestions by default and makes the selected month an explicit filter", async () => {
     render(<App />);
-    await openWorkspaceTab("Kategorien & Regeln");
-    fireEvent.click(await screen.findByRole("tab", { name: /Vorschläge/ }));
+    await openWorkspaceTab("AI-Vorschläge");
 
     expect(await screen.findByRole("button", { name: "Alle offenen (2)" })).toHaveClass("active");
     expect(screen.getByText("Café Morgen")).toBeInTheDocument();
@@ -303,8 +510,7 @@ describe("Finance UI contract", () => {
     window.__FINANCE_IPC__ = { ...original, invoke };
     render(<App />);
 
-    await openWorkspaceTab("Kategorien & Regeln");
-    fireEvent.click(await screen.findByRole("tab", { name: /Vorschläge/ }));
+    await openWorkspaceTab("AI-Vorschläge");
     const suggestion = (await screen.findByText("Café Morgen")).closest("article") as HTMLElement;
     fireEvent.click(within(suggestion).getByRole("checkbox", { name: "Für ähnliche Transaktionen merken" }));
     fireEvent.click(within(suggestion).getByRole("button", { name: "Bestätigen" }));
@@ -317,8 +523,7 @@ describe("Finance UI contract", () => {
 
   it("offers understandable category management", async () => {
     render(<App />);
-    await openWorkspaceTab("Kategorien & Regeln");
-    fireEvent.click(await screen.findByRole("tab", { name: "Verwalten" }));
+    await openWorkspaceTab("Kategorien");
     expect(await screen.findByRole("heading", { name: "Kategorien verwalten" })).toBeInTheDocument();
     expect(screen.getByText(/Umbenennen verändert bestehende Zuordnungen nicht/)).toBeInTheDocument();
     fireEvent.change(screen.getByPlaceholderText("z. B. Haustiere"), { target: { value: "Haustiere" } });

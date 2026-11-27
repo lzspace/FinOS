@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,7 @@ from finance_extension.category_shadow import (
     confirm_category_suggestion,
     correct_category_suggestion,
     create_classification_rule_from_suggestion,
+    generate_category_shadow_suggestion,
     generate_visible_category_suggestions,
     list_category_suggestions,
     reject_category_suggestion,
@@ -32,6 +34,18 @@ from finance_extension.importer import import_csv, normalize_batch
 from finance_extension.recovery import create_backup, restore_backup
 from finance_extension.reconciliation import reconciled_monthly_cashflow
 from finance_extension.store import LocalFinanceStore, StoreInvariantError
+from finance_extension.suggestion_runs import (
+    advance_suggestion_run,
+    correct_confirmed_merchant_name,
+    decide_merchant_name,
+    pending_merchant_names,
+    start_suggestion_run,
+)
+from finance_extension.provider_memory import (
+    ProviderMemory,
+    confirmed_provider_decisions,
+    provider_memory_report,
+)
 
 
 CSV = """booking_date,value_date,amount,currency,counterparty,description
@@ -77,6 +91,18 @@ class MockSuggestionProvider:
         return None
 
 
+class MockMerchantProvider(MockSuggestionProvider):
+    def __init__(self, merchant_name: str = "REWE") -> None:
+        super().__init__()
+        self.merchant_name = merchant_name
+
+    def infer_structured(self, request: Any) -> dict[str, Any]:
+        if request.purpose == "MERCHANT_NAME_SUGGESTION":
+            self.requests.append(request)
+            return {"merchant_name": self.merchant_name if "REWE" in request.prompt else None}
+        return super().infer_structured(request)
+
+
 class CategorySuggestionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -102,6 +128,235 @@ class CategorySuggestionTests(unittest.TestCase):
         result = generate_visible_category_suggestions(self.store, provider)
         self.assertEqual(result["generated"], 1)
         return list_category_suggestions(self.store, {"status": "PENDING"})[0]
+
+    def test_local_suggestion_run_recovers_durable_progress_and_keeps_decisions_separate(self) -> None:
+        provider = MockMerchantProvider()
+        api = FinanceApplicationService(self.store, local_model_service=provider)
+        preview = api.query("PreviewLocalSuggestionRun", {"period": "2026-07"})["data"]
+        self.assertEqual(preview["category_count"], 1)
+        self.assertGreaterEqual(preview["merchant_count"], 1)
+        run = api.command("StartLocalSuggestionRun", {"period": "2026-07"})["result"]
+        request = {"run_id": run["run_id"], "processed": 0}
+        first = api.command("AdvanceLocalSuggestionRun", request)["result"]
+        self.assertEqual(first["processed"], 1)
+        self.assertEqual(api.command("AdvanceLocalSuggestionRun", request)["result"], first)
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(api.command("StartLocalSuggestionRun", {"period": "2026-07"})["result"], first)
+
+        # Reopen the encrypted checkpoint without allowing close() to flush the in-memory store.
+        self.store.discard()
+        self.store.close()
+        self.store = LocalFinanceStore(self.data, self.key).open()
+        api = FinanceApplicationService(self.store, local_model_service=provider)
+        self.assertEqual(api.query("GetLocalSuggestionRun", {"period": "2026-07"})["data"], first)
+        api.command("SetLocalSuggestionRunStatus", {"run_id": run["run_id"], "action": "PAUSE"})
+        request["processed"] = 1
+        paused = api.command("AdvanceLocalSuggestionRun", request)["result"]
+        self.assertEqual((paused["status"], paused["processed"]), ("PAUSED", 1))
+        api.command("SetLocalSuggestionRunStatus", {"run_id": run["run_id"], "action": "RESUME"})
+        while paused["processed"] < paused["total"]:
+            request["processed"] = paused["processed"]
+            paused = api.command("AdvanceLocalSuggestionRun", request)["result"]
+        self.assertEqual(paused["status"], "COMPLETED")
+        self.assertEqual((paused["category_generated"], paused["merchant_generated"]), (1, 1))
+        self.assertEqual(len(self.store.events("CategorySuggestionGenerated")), 1)
+        self.assertEqual(len(self.store.events("MerchantNameSuggested")), 1)
+
+        row = api.query("ListPendingMerchantNameSuggestions", {"period": "2026-07"})["data"]["suggestions"][0]
+        detail = api.query("GetTransactionDetails", {"transaction_id": self.debit})["data"]
+        self.assertNotIn("merchant_display_name", detail)
+        api.command("DecideMerchantNameSuggestion", {
+            "suggestion_id": row["suggestion_id"],
+            "action": "CORRECT",
+            "name": "REWE Hauptstraße",
+        })
+        detail = api.query("GetTransactionDetails", {"transaction_id": self.debit})["data"]
+        self.assertEqual(detail["merchant_display_name"], "REWE Hauptstraße")
+        self.assertEqual(detail["counterparty"], row["bank_counterparty"])
+        self.assertEqual(detail["category_code"], "UNCLASSIFIED")
+        self.assertEqual(len(list_category_suggestions(self.store, {"status": "PENDING"})), 1)
+
+    def test_merchant_suggestion_is_independent_of_category_and_rejection_is_respected(self) -> None:
+        confirm_classification(self.store, self.debit, "FOOD_GROCERIES")
+        provider = MockMerchantProvider()
+        run = start_suggestion_run(self.store, provider, "2026-07")
+        while run["status"] == "RUNNING":
+            run = advance_suggestion_run(self.store, provider, run["run_id"], run["processed"])
+        self.assertEqual(run["category_generated"], 0)
+        self.assertEqual(run["merchant_generated"], 1)
+        suggestion = pending_merchant_names(self.store, "2026-07")[0]
+        decide_merchant_name(self.store, suggestion["suggestion_id"], "REJECT", None)
+        self.assertEqual(pending_merchant_names(self.store, "2026-07"), [])
+        with self.assertRaisesRegex(StoreInvariantError, "ALREADY_DECIDED"):
+            decide_merchant_name(self.store, suggestion["suggestion_id"], "CONFIRM", None)
+        next_run = start_suggestion_run(self.store, provider, "2026-07")
+        while next_run and next_run["status"] == "RUNNING":
+            next_run = advance_suggestion_run(
+                self.store, provider, next_run["run_id"], next_run["processed"],
+            )
+        self.assertEqual(len(self.store.events("MerchantNameSuggested")), 1)
+        self.assertEqual(
+            active_classifications(self.store)[self.debit]["payload"]["category_code"],
+            "FOOD_GROCERIES",
+        )
+
+    def test_ungrounded_merchant_name_is_never_sent_for_review(self) -> None:
+        provider = MockMerchantProvider("Erfundener Anbieter")
+        run = start_suggestion_run(self.store, provider, "2026-07")
+        while run["status"] == "RUNNING":
+            run = advance_suggestion_run(self.store, provider, run["run_id"], run["processed"])
+        self.assertEqual(run["failed"], 1)
+        self.assertEqual(pending_merchant_names(self.store, "2026-07"), [])
+
+    def _add_provider_booking(self, month: str, counterparty: str) -> str:
+        source = self.root / f"{month}-{len(self.store.events('TransactionNormalized'))}.csv"
+        source.write_text(
+            "booking_date,value_date,amount,currency,counterparty,description\n"
+            f"{month}-12,{month}-12,-19.00,EUR,{counterparty},Kartenzahlung\n",
+            encoding="utf-8",
+        )
+        normalize_batch(self.store, import_csv(self.store, source, "acc_giro"))
+        return self.store.events("TransactionNormalized")[-1]["payload"]["transaction_id"]
+
+    def _run_provider_month(self, provider: MockMerchantProvider, month: str) -> list[dict[str, Any]]:
+        run = start_suggestion_run(self.store, provider, month)
+        while run and run["status"] == "RUNNING":
+            run = advance_suggestion_run(self.store, provider, run["run_id"], run["processed"])
+        return pending_merchant_names(self.store, month)
+
+    def test_provider_memory_reuses_spellings_and_measures_calls_over_months(self) -> None:
+        provider = MockMerchantProvider()
+        july = self._run_provider_month(provider, "2026-07")[0]
+        decide_merchant_name(self.store, july["suggestion_id"], "CONFIRM", None)
+        provider.requests.clear()
+        first = self._add_provider_booking("2026-08", "REWE SAGT DANKE 9382")
+        second = self._add_provider_booking("2026-08", "REWE CITY KARTENZAHLUNG")
+        rows = self._run_provider_month(provider, "2026-08")
+        self.assertEqual({row["transaction_id"] for row in rows}, {first, second})
+        self.assertTrue(all(row["source"] == "MEMORY" and row["suggested_name"] == "REWE"
+                            for row in rows))
+        self.assertFalse(any(request.purpose == "MERCHANT_NAME_SUGGESTION"
+                             for request in provider.requests))
+        api = FinanceApplicationService(self.store, local_model_service=provider)
+        self.assertNotIn("merchant_display_name",
+                         api.query("GetTransactionDetails", {"transaction_id": first})["data"])
+        self.assertFalse(any("confirmed_provider_name" in request.prompt
+                             for request in provider.requests))
+        for row in rows:
+            if row["transaction_id"] == first:
+                decide_merchant_name(self.store, row["suggestion_id"], "CONFIRM", None)
+            else:
+                decide_merchant_name(self.store, row["suggestion_id"], "REJECT", None)
+        report = api.query("GetProviderMemoryReport", {"period": "2026-08"})["data"]
+        self.assertEqual(report["hit_rate"], 1)
+        self.assertEqual(report["llm_avoidance_rate"], 1)
+        self.assertEqual(report["sources"]["MEMORY"]["verified"], 1)
+        self.assertEqual(report["sources"]["LLM"]["attempts"], 0)
+
+        original = confirmed_provider_decisions(self.store)[first]
+        api.command("CorrectConfirmedMerchantName", {
+            "transaction_id": first, "expected_decision_id": original["decision_id"],
+            "name": "Lokaler Markt",
+        })
+        detail = api.query("GetTransactionDetails", {"transaction_id": first})["data"]
+        self.assertEqual(detail["counterparty"], "REWE SAGT DANKE 9382")
+        self.assertEqual(detail["merchant_display_name"], "Lokaler Markt")
+        self.store.close()
+        self.store = LocalFinanceStore(self.data, self.key).open()
+        september = self._add_provider_booking("2026-09", "REWE MARKT GMBH 4821")
+        rows = self._run_provider_month(provider, "2026-09")
+        self.assertEqual(rows[0]["transaction_id"], september)
+        self.assertEqual((rows[0]["source"], rows[0]["memory_match"]), ("LLM", "CONFLICT"))
+        report = provider_memory_report(self.store, "2026-09")
+        self.assertEqual((report["conflict_rate"], report["llm_avoidance_rate"]), (1, 0))
+        july_decision = confirmed_provider_decisions(self.store)[self.debit]
+        correct_confirmed_merchant_name(
+            self.store, self.debit, july_decision["decision_id"], "Lokaler Markt",
+        )
+        self.assertEqual(
+            ProviderMemory(self.store).lookup({"counterparty": "REWE SAGT DANKE 1111"}),
+            ("HIT", "Lokaler Markt"),
+        )
+        self.assertEqual(
+            ProviderMemory(self.store).lookup({"counterparty": "REWE BANK 1111"}),
+            ("MISS", None),
+        )
+        with self.assertRaisesRegex(StoreInvariantError, "DECISION_CHANGED"):
+            correct_confirmed_merchant_name(
+                self.store, first, original["decision_id"], "Veralteter Name",
+            )
+
+    def test_dashboard_can_retry_and_dismiss_cancelled_suggestion_jobs(self) -> None:
+        api = FinanceApplicationService(self.store, local_model_service=MockMerchantProvider())
+        first = api.command("StartLocalSuggestionRun", {"period": "2026-07"})["result"]
+        run_id = first["run_id"]
+        listed = api.query("ListLocalAIJobs")["data"]["jobs"]
+        self.assertEqual((listed[0]["run_id"], listed[0]["status"]), (run_id, "RUNNING"))
+        with self.assertRaisesRegex(StoreInvariantError, "FINANCE_AI_JOB_NOT_CANCELLED"):
+            api.command("ControlLocalAIJob", {"job_id": run_id, "action": "DISMISS"})
+        api.command("AdvanceLocalAIJob", {"job_id": run_id, "processed": 0})
+        api.command("ControlLocalAIJob", {"job_id": run_id, "action": "CANCEL"})
+        retry = api.command("ControlLocalAIJob", {"job_id": run_id, "action": "RETRY"})["result"]
+        self.assertEqual(retry["dismissed_id"], run_id)
+        replacement = retry["job"]
+        self.assertNotEqual(replacement["run_id"], run_id)
+        self.assertEqual(replacement["total"], first["total"] - 1)
+        self.assertEqual(len(self.store.events("CategorySuggestionGenerated")), 1)
+        api.command("ControlLocalAIJob", {"job_id": replacement["run_id"], "action": "CANCEL"})
+        api.command("ControlLocalAIJob", {"job_id": replacement["run_id"], "action": "DISMISS"})
+        self.store.discard()
+        self.store.close()
+        self.store = LocalFinanceStore(self.data, self.key).open()
+        api = FinanceApplicationService(self.store)
+        self.assertEqual(api.query("ListLocalAIJobs")["data"]["jobs"], [])
+        self.assertEqual(len(self.store.events("LocalSuggestionRunStarted")), 2)
+        self.assertEqual(len(self.store.events("CategorySuggestionGenerated")), 1)
+
+    def test_dashboard_historical_job_advances_one_step_and_retries_only_remainder(self) -> None:
+        provider = MockSuggestionProvider()
+        api = FinanceApplicationService(self.store, local_model_service=provider)
+        second = self._add_provider_booking("2026-08", "REWE CITY KARTENZAHLUNG")
+        confirm_classification(self.store, self.debit, "FOOD_GROCERIES")
+        confirm_classification(self.store, second, "FOOD_GROCERIES")
+        api.command("EnableCategoryShadowMode", {})
+        run = api.command("StartLocalAIEvaluationJob", {})["result"]
+        self.assertEqual((run["kind"], run["total"], len(provider.requests)), ("EVALUATION", 2, 0))
+        payload = {"job_id": run["run_id"], "processed": 0}
+        checkpoint = api.command("AdvanceLocalAIJob", payload)["result"]
+        self.assertEqual(checkpoint["processed"], 1)
+        self.assertEqual(api.command("AdvanceLocalAIJob", payload)["result"], checkpoint)
+        self.assertEqual(len(provider.requests), 1)
+        api.command("ControlLocalAIJob", {"job_id": run["run_id"], "action": "CANCEL"})
+        retry = api.command("ControlLocalAIJob", {"job_id": run["run_id"], "action": "RETRY"})["result"]
+        self.assertEqual(retry["job"]["total"], 1)
+        complete = api.command("AdvanceLocalAIJob", {
+            "job_id": retry["job"]["run_id"], "processed": 0,
+        })["result"]
+        self.assertEqual(complete["status"], "COMPLETED")
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(len(self.store.events("CategorySuggestionEvaluated")), 2)
+
+    def test_only_confirmed_provider_context_reaches_visible_category_prompt(self) -> None:
+        provider = MockMerchantProvider()
+        july = self._run_provider_month(provider, "2026-07")[0]
+        category = list_category_suggestions(self.store, {"status": "PENDING"})[0]
+        reject_category_suggestion(self.store, category["suggestion_id"])
+        decide_merchant_name(self.store, july["suggestion_id"], "CORRECT", "Beispielanbieter")
+        classified = generate_category_shadow_suggestion(
+            self.store, provider, self.debit, mode="SUGGESTION",
+        )["suggestion"]
+        request = json.loads(provider.requests[-1].prompt)
+        self.assertEqual(request["transaction"]["confirmed_provider_name"], "Beispielanbieter")
+        self.assertEqual(request["transaction"]["merchant"], "REWE Markt")
+        decision = confirmed_provider_decisions(self.store)[self.debit]
+        self.assertEqual(classified["provider_name_decision_id"], decision["decision_id"])
+        correct_confirmed_merchant_name(
+            self.store, self.debit, decision["decision_id"], "Beispielmarkt",
+        )
+        self.assertEqual(category_suggestion_states(self.store)[classified["suggestion_id"]]["status"],
+                         "STALE")
+        self.assertEqual(active_classifications(self.store)[self.debit]["payload"]["category_code"],
+                         "UNCLASSIFIED")
 
     def test_pending_suggestion_has_no_finance_projection_side_effect(self) -> None:
         before_breakdown = category_breakdown(self.store, "2026-07")
@@ -261,6 +516,22 @@ class CategorySuggestionTests(unittest.TestCase):
         self.assertEqual(len(pending["suggestions"]), 1)
         self.assertEqual(summary["pending_count"], 1)
         self.assertFalse(summary["automatic_acceptance"])
+
+    def test_public_command_generates_missing_suggestions_for_selected_period(self) -> None:
+        application = FinanceApplicationService(
+            self.store, local_model_service=MockSuggestionProvider()  # type: ignore[arg-type]
+        )
+
+        result = application.command(
+            "GenerateVisibleCategorySuggestions",
+            {"period": "2026-07", "max_batch_size": 100},
+        )["result"]
+
+        self.assertEqual(result["generated"], 1)
+        pending = application.query(
+            "ListPendingCategorySuggestions", {"period": "2026-07"}
+        )["data"]
+        self.assertEqual(len(pending["suggestions"]), 1)
 
     def test_open_queue_reuses_transaction_and_evaluation_context(self) -> None:
         extra = self.root / "more-transactions.csv"

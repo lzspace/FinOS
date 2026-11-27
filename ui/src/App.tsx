@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { DESKTOP_CONTRACT_VERSION, DesktopOperationError, financeBridge, SchemaCompatibilityError } from "./bridge";
 import { Imports } from "./Imports";
+import { LocalSuggestionRunPanel, MerchantNameReview, type MerchantSuggestion } from "./LocalSuggestionRun";
+import { ConfirmedMerchantNameEditor, ProviderMemoryMetrics, type ProviderMemoryReport } from "./ProviderMemory";
+import { DashboardAIJobs, LocalAIJobsProvider, useLocalAIJobs } from "./LocalAIJobs";
 import type {
   CapabilityManifest,
   Category,
@@ -49,7 +52,7 @@ import { eventLabel } from "./eventLabels";
 import { statusLabel, statusTone } from "./statusLabels";
 
 type PageId = "overview" | "workspace" | "accounts" | "transactions" | "categories" | "recurring" | "forecast" | "wealth" | "reviews" | "imports" | "settings";
-type WorkspaceTab = "tasks" | "bookings" | "categories";
+type WorkspaceTab = "tasks" | "bookings" | "category_overview" | "category_manage" | "suggestions" | "rules";
 type QueryResult<T> = { state: ViewState; envelope?: Envelope<T>; error?: string };
 type ReviewType = "CATEGORY" | "AI_SUGGESTION" | "BALANCE" | "IMPORT" | "RELATION" | "FORMAT_CHANGE";
 type ReviewItem = {
@@ -175,13 +178,17 @@ const OPENING_SUGGESTION_REASON: Record<string, string> = {
   CURRENCY_MISMATCH: "Die Währung des vorherigen Saldos passt nicht zum Konto.",
 };
 
-function useFinanceQuery<T>(name: string, payload: Record<string, unknown> = {}, enabled = true, refreshToken = 0): QueryResult<T> {
+function useFinanceQuery<T>(name: string, payload: Record<string, unknown> = {}, enabled = true, refreshToken = 0, retainResult = false): QueryResult<T> {
   const signature = JSON.stringify(payload);
+  const previousQuery = useRef("");
   const [result, setResult] = useState<QueryResult<T>>({ state: "LOADING" });
   useEffect(() => {
     if (!enabled) return;
     let active = true;
-    setResult({ state: "LOADING" });
+    const query = name + signature;
+    const retain = retainResult && previousQuery.current === query;
+    previousQuery.current = query;
+    setResult((current) => retain && current.envelope ? current : { state: "LOADING" });
     financeBridge.query<T>(name, JSON.parse(signature) as Record<string, unknown>)
       .then((envelope) => active && setResult({
         state: envelope.projection_sequence < envelope.event_store_sequence ? "STALE" : envelope.state,
@@ -192,7 +199,7 @@ function useFinanceQuery<T>(name: string, payload: Record<string, unknown> = {},
         error: error instanceof Error ? error.message : "Unbekannter Fehler",
       }));
     return () => { active = false; };
-  }, [enabled, name, refreshToken, signature]);
+  }, [enabled, name, refreshToken, retainResult, signature]);
   return result;
 }
 
@@ -416,7 +423,19 @@ export function App() {
   const visibleNavigation = navigation.filter((item) => !item.capability || enabled[item.capability]);
   const openReviews = reviewInbox.envelope?.data.total_open ?? 0;
   const navigate = (nextPage: PageId, target: NavigationTarget = null) => {
-    const targetWorkspaceTab = nextPage === "transactions" ? "bookings" : nextPage === "categories" ? "categories" : nextPage === "reviews" ? "tasks" : null;
+    const targetWorkspaceTab: WorkspaceTab | null = nextPage === "transactions"
+      ? "bookings"
+      : nextPage === "categories"
+        ? target?.view === "suggestions"
+          ? "suggestions"
+          : target?.view === "rules"
+            ? "rules"
+            : target?.view === "manage"
+              ? "category_manage"
+              : "category_overview"
+        : nextPage === "reviews"
+          ? "tasks"
+          : null;
     if (nextPage === "reviews" || nextPage === "workspace") setReviewRefresh((value) => value + 1);
     const targetPeriod = target?.period ?? (nextPage === "imports" && target?.view === "month" ? target.entity_id : undefined);
     if (targetPeriod && /^\d{4}-\d{2}$/.test(targetPeriod)) {
@@ -446,7 +465,7 @@ export function App() {
   }
 
   return (
-    <div className="shell">
+    <LocalAIJobsProvider><div className="shell">
       {financeBridge.isPreview && <div className="preview-banner" role="status">
         UI-VORSCHAU · ausschließlich synthetische Beispieldaten · kein Realdatenimport
       </div>}
@@ -479,9 +498,9 @@ export function App() {
         {page === "forecast" && <Forecast month={month} />}
         {page === "wealth" && <Wealth asOf={asOf} />}
         {page === "imports" && <Imports uiMonth={month} manifest={manifest.envelope.data} focusExportId={navigationTarget?.page === "imports" ? navigationTarget.entity_id : undefined} focusView={navigationTarget?.page === "imports" ? navigationTarget.view : undefined} onOpenReviews={() => navigate("reviews")} />}
-        {page === "settings" && <Settings manifest={manifest.envelope.data} />}
+        {page === "settings" && <Settings manifest={manifest.envelope.data} month={month} />}
       </main>
-    </div>
+    </div></LocalAIJobsProvider>
   );
 }
 
@@ -609,6 +628,13 @@ function Overview({ period, reviewInbox, onReviewResolved, onNavigate }: { perio
     </div>
     <section className="panel privacy-note"><span className="shield">◇</span><div><strong>Deine Finanzdaten bleiben auf diesem Gerät.</strong><p>Bestände stammen aus expliziten Salden-Snapshots; berechnete Werte und Prognosen sind klar gekennzeichnet.</p></div><span className="sequence">Projektion #{result.envelope?.projection_sequence}</span></section>
   </>}</QueryBoundary>}
+  {view === "CURRENT" && <DashboardAIJobs monthLabel={monthLabel} onOpenResults={(job) => {
+    if (job.kind === "SUGGESTIONS" && job.period) {
+      onNavigate("categories", { page: "categories", view: "suggestions", entity_id: "", period: job.period });
+    } else {
+      onNavigate("settings", job.period ? { page: "settings", view: "calibration", entity_id: "", period: job.period } : null);
+    }
+  }} />}
   </>;
 }
 
@@ -782,7 +808,7 @@ function DashboardTransactions({ result, accounts, onOpenAll, onOpen }: { result
   return <section className="panel dashboard-transactions"><PanelHeader title="Letzte Transaktionen" subtitle="Im gewählten Zeitraum" action="Alle Transaktionen" onAction={onOpenAll} />
     {result.state === "LOADING" ? <div className="dashboard-card-empty"><span className="loader" /><p>Transaktionen werden geladen …</p></div>
       : rows.length === 0 ? <div className="dashboard-card-empty"><p>Für diesen Zeitraum liegen keine Buchungen vor.</p></div>
-      : <div className="dashboard-transaction-list"><div className="dashboard-transaction-head"><span>Datum</span><span>Händler</span><span>Kategorie</span><span>Konto</span><span>Betrag</span></div>{rows.map((item) => <button key={item.transaction_id} onClick={() => onOpen(item.transaction_id)} aria-label={`${item.counterparty || "Transaktion"} öffnen`}><time>{date(item.booking_date)}</time><span><strong>{item.counterparty || "Unbekannter Händler"}</strong><small>{item.description || item.normalized_description || "Keine Beschreibung"}</small></span><span>{categoryLabel(item.category_code)}</span><span>{accountNames[item.account_id ?? ""] ?? item.account_id ?? "–"}</span><b className={Number(item.amount) >= 0 ? "positive-text" : ""}>{money(item.amount, item.currency)}</b></button>)}</div>}
+      : <div className="dashboard-transaction-list"><div className="dashboard-transaction-head"><span>Datum</span><span>Händler</span><span>Kategorie</span><span>Konto</span><span>Betrag</span></div>{rows.map((item) => <button key={item.transaction_id} onClick={() => onOpen(item.transaction_id)} aria-label={`${item.merchant_display_name || item.counterparty || "Transaktion"} öffnen`}><time>{date(item.booking_date)}</time><span><strong>{item.merchant_display_name || item.counterparty || "Unbekannter Händler"}</strong><small>{item.description || item.normalized_description || "Keine Beschreibung"}</small></span><span>{categoryLabel(item.category_code)}</span><span>{accountNames[item.account_id ?? ""] ?? item.account_id ?? "–"}</span><b className={Number(item.amount) >= 0 ? "positive-text" : ""}>{money(item.amount, item.currency)}</b></button>)}</div>}
   </section>;
 }
 
@@ -975,7 +1001,7 @@ function AccountTabTransactions({ accountId, periodPayload, onNavigate, onAudit 
       <thead><tr><th>Datum</th><th>Gegenpartei</th><th>Kategorie</th><th>Relation</th><th className="numeric">Betrag</th><th>Status</th><th>Nachverfolgung</th></tr></thead>
       <tbody>{transactions.map((item: AccountTransactionRow) => <tr key={item.transaction_id}>
         <td>{date(item.booking_date)}</td>
-        <td>{item.counterparty}<small>{item.normalized_description ?? "–"}</small></td>
+        <td>{item.merchant_display_name || item.counterparty}<small>{item.normalized_description ?? "–"}</small></td>
         <td><button className="table-link" onClick={() => onNavigate("categories", { page: "categories", view: "manage", entity_id: item.category_code ?? "UNCLASSIFIED" })}>{categoryLabel(item.category_code ?? "UNCLASSIFIED")}</button></td>
         <td>{relationStatusLabel(item.transfer_status ?? "NONE")}</td>
         <td className={`numeric amount ${Number(item.amount) >= 0 ? "positive-text" : ""}`}>{money(item.amount, item.currency)}</td>
@@ -1250,20 +1276,31 @@ function PanelHeader({ title, subtitle, action, onAction }: { title: string; sub
 
 function UnifiedFinanceWorkspace({ activeTab, onTabChange, inbox, month, periodPayload, navigationTarget, onNavigate }: { activeTab: WorkspaceTab; onTabChange: (tab: WorkspaceTab) => void; inbox: QueryResult<ReviewInbox>; month: string; periodPayload: Record<string, unknown>; navigationTarget: NavigationTarget; onNavigate: (page: PageId, target?: NavigationTarget) => void }) {
   const openReviews = inbox.envelope?.data.total_open ?? 0;
+  const headings: Record<WorkspaceTab, [string, string]> = {
+    tasks: ["Offene Aufgaben bearbeiten", "Alle fachlichen Prüfungen aus den vorhandenen Projektionen an einem Ort."],
+    bookings: ["Buchungen durchsuchen", "Filtern, prüfen und kategorisieren – ohne den Kontext zu verlieren."],
+    category_overview: ["Kategorien im Überblick", "Verstehe die aktuelle Verteilung und erkenne noch unklassifizierte Buchungen."],
+    category_manage: ["Kategorien verwalten", "Eigene Kategorien zentral anlegen, umbenennen und archivieren."],
+    suggestions: ["AI-Vorschläge prüfen", "Lokale Vorschläge bestätigen, korrigieren oder ablehnen."],
+    rules: ["Kategorisierungsregeln", "Deterministische Regeln verwalten, die vor dem lokalen Modell greifen."],
+  };
   return <section className="unified-finance-workspace">
     <header className="unified-workspace-header">
-      <div><span className="eyebrow">GEMEINSAMER ARBEITSBEREICH</span><h2>{activeTab === "tasks" ? "Offene Aufgaben bearbeiten" : activeTab === "bookings" ? "Buchungen durchsuchen" : "Kategorien und Regeln verwalten"}</h2><p>{activeTab === "tasks" ? "Alle fachlichen Prüfungen aus den vorhandenen Projektionen an einem Ort." : activeTab === "bookings" ? "Filtern, prüfen und kategorisieren – ohne den Kontext zu verlieren." : "Struktur, eigene Kategorien und deterministische Regeln zentral pflegen."}</p></div>
+      <div><span className="eyebrow">GEMEINSAMER ARBEITSBEREICH</span><h2>{headings[activeTab][0]}</h2><p>{headings[activeTab][1]}</p></div>
       <span className="workspace-privacy">◇ Lokal verarbeitet · keine automatische AI-Übernahme</span>
     </header>
     <nav className="unified-workspace-tabs" aria-label="Bereiche des Arbeitsbereichs">
       <button className={activeTab === "tasks" ? "active" : ""} aria-current={activeTab === "tasks" ? "page" : undefined} onClick={() => onTabChange("tasks")}>Aufgaben{openReviews > 0 && <span>{openReviews}</span>}</button>
       <button className={activeTab === "bookings" ? "active" : ""} aria-current={activeTab === "bookings" ? "page" : undefined} onClick={() => onTabChange("bookings")}>Buchungen</button>
-      <button className={activeTab === "categories" ? "active" : ""} aria-current={activeTab === "categories" ? "page" : undefined} onClick={() => onTabChange("categories")}>Kategorien &amp; Regeln</button>
+      <button className={activeTab === "category_overview" ? "active" : ""} aria-current={activeTab === "category_overview" ? "page" : undefined} onClick={() => onTabChange("category_overview")}>Kategorieübersicht</button>
+      <button className={activeTab === "category_manage" ? "active" : ""} aria-current={activeTab === "category_manage" ? "page" : undefined} onClick={() => onTabChange("category_manage")}>Kategorien</button>
+      <button className={activeTab === "suggestions" ? "active" : ""} aria-current={activeTab === "suggestions" ? "page" : undefined} onClick={() => onTabChange("suggestions")}>AI-Vorschläge</button>
+      <button className={activeTab === "rules" ? "active" : ""} aria-current={activeTab === "rules" ? "page" : undefined} onClick={() => onTabChange("rules")}>Regeln</button>
     </nav>
     <div className={`unified-workspace-content mode-${activeTab}`}>
       {activeTab === "tasks" && <Workspace inbox={inbox} focusAccountId={navigationTarget?.page === "reviews" && navigationTarget.view === "account" ? navigationTarget.entity_id : undefined} onOpen={(target) => onNavigate(target.page, target)} />}
       {activeTab === "bookings" && <Transactions month={month} periodPayload={periodPayload} focusId={navigationTarget?.page === "transactions" ? navigationTarget.entity_id : undefined} initialView={navigationTarget?.page === "transactions" ? navigationTarget.view : undefined} onNavigate={onNavigate} />}
-      {activeTab === "categories" && <Categories month={month} initialTab={navigationTarget?.page === "categories" ? navigationTarget.view : undefined} focusId={navigationTarget?.page === "categories" && navigationTarget.entity_id ? navigationTarget.entity_id : undefined} initialPeriodScope={navigationTarget?.page === "categories" && Boolean(navigationTarget.period)} />}
+      {activeTab !== "tasks" && activeTab !== "bookings" && <Categories month={month} view={activeTab === "category_overview" ? "overview" : activeTab === "category_manage" ? "manage" : activeTab} focusId={navigationTarget?.page === "categories" && navigationTarget.entity_id ? navigationTarget.entity_id : undefined} initialPeriodScope={navigationTarget?.page === "categories" && Boolean(navigationTarget.period)} />}
     </div>
   </section>;
 }
@@ -1342,15 +1379,16 @@ function Transactions({ month, periodPayload, focusId, initialView, onNavigate }
         <button className="text-button" onClick={() => setFilters({ account: "ALL", category: "ALL", direction: "ALL", minimum: "", maximum: "", classification: "ALL", ai: "ALL", importId: "ALL" })}>Filter zurücksetzen</button>
       </section>
       {selectedIds.size > 0 && <section className="panel bulk-bar" aria-label="Mehrfachauswahl"><strong>{selectedIds.size} ausgewählt</strong><select aria-label="Kategorie für Auswahl" value={bulkCategory} onChange={(event) => setBulkCategory(event.target.value)}><option value="">Kategorie wählen</option>{catalogue.filter((item) => item.status === "ACTIVE").map((item) => <option value={item.category_code} key={item.category_code}>{item.display_name}</option>)}</select><button className="primary small" disabled={!bulkCategory} onClick={setBulkClassification}>Kategorie setzen</button><button className="secondary small" disabled={!Array.from(selectedIds).some((id) => suggestionByTransaction.has(id))} onClick={() => { const id = Array.from(selectedIds).find((candidate) => suggestionByTransaction.has(candidate)); const item = transactions.find((transaction) => transaction.transaction_id === id); if (item) setSelected({ ...item, category_code: categoryOverrides[item.transaction_id] ?? item.category_code }); }}>AI-Vorschläge prüfen</button><small>Relationen und Salden können nicht gesammelt geändert werden.</small></section>}
-      <section className="panel table-panel transaction-worktable"><table><thead><tr><th><input aria-label="Alle sichtbaren Transaktionen markieren" type="checkbox" checked={allVisibleSelected} onChange={() => setSelectedIds(allVisibleSelected ? new Set() : new Set(visible.map((item) => item.transaction_id)))} /></th><th>Datum</th><th>Händler</th><th>Beschreibung</th><th>Kategorie</th><th>Konto</th><th className="numeric">Betrag</th><th>Status</th></tr></thead><tbody>{visible.map((item) => { const category = categoryOverrides[item.transaction_id] ?? item.category_code; const suggestion = suggestionByTransaction.get(item.transaction_id); return <tr key={item.transaction_id} tabIndex={0} className={selected?.transaction_id === item.transaction_id ? "active-row" : ""} onKeyDown={(event) => { if (event.key === "Enter") setSelected({ ...item, category_code: category }); if (event.key === " ") { event.preventDefault(); setSelectedIds((current) => { const next = new Set(current); next.has(item.transaction_id) ? next.delete(item.transaction_id) : next.add(item.transaction_id); return next; }); } }} onDoubleClick={() => setSelected({ ...item, category_code: category })}><td><input aria-label={`${item.counterparty} markieren`} type="checkbox" checked={selectedIds.has(item.transaction_id)} onChange={() => setSelectedIds((current) => { const next = new Set(current); next.has(item.transaction_id) ? next.delete(item.transaction_id) : next.add(item.transaction_id); return next; })} /></td><td>{date(item.booking_date)}</td><td><button className="table-link" onClick={() => setSelected({ ...item, category_code: category })}>{item.counterparty || "Unbekannter Händler"}</button></td><td>{item.description || item.normalized_description || "–"}</td><td><span className={`category-tag ${category === "UNCLASSIFIED" ? "warn" : ""}`}>{categoryLabel(category)}</span></td><td>{accountNames[item.account_id ?? ""] ?? item.account_id ?? "–"}</td><td className={`numeric amount ${Number(item.amount) >= 0 ? "positive-text" : ""}`}>{money(item.amount, item.currency)}</td><td><span className={`status-badge ${suggestion ? "paused" : category === "UNCLASSIFIED" ? "missed" : "confirmed"}`}>{suggestion ? "AI-Vorschlag offen" : category === "UNCLASSIFIED" ? "Kategorie offen" : "Kategorisiert"}</span></td></tr>; })}</tbody></table>{has_more && next_cursor && <footer className="table-pagination"><button className="secondary" onClick={() => setCursor(next_cursor)}>Weitere 50 laden</button></footer>}</section>
-      {selected && <TransactionSidePanel transaction={selected} accountName={accountNames[selected.account_id ?? ""]} suggestion={suggestionByTransaction.get(selected.transaction_id)} categories={catalogue} onClose={() => setSelected(null)} onOpenImport={(exportId) => onNavigate("imports", { page: "imports", view: "detail", entity_id: exportId })} onSaved={(category) => { setCategoryOverrides((current) => ({ ...current, [selected.transaction_id]: category })); setSelected((current) => current ? { ...current, category_code: category } : current); setMessage("Entscheidung wurde gespeichert."); setRefresh((value) => value + 1); }} />}
+      <section className="panel table-panel transaction-worktable"><table><thead><tr><th><input aria-label="Alle sichtbaren Transaktionen markieren" type="checkbox" checked={allVisibleSelected} onChange={() => setSelectedIds(allVisibleSelected ? new Set() : new Set(visible.map((item) => item.transaction_id)))} /></th><th>Datum</th><th>Händler</th><th>Beschreibung</th><th>Kategorie</th><th>Konto</th><th className="numeric">Betrag</th><th>Status</th></tr></thead><tbody>{visible.map((item) => { const category = categoryOverrides[item.transaction_id] ?? item.category_code; const suggestion = suggestionByTransaction.get(item.transaction_id); return <tr key={item.transaction_id} tabIndex={0} className={selected?.transaction_id === item.transaction_id ? "active-row" : ""} onKeyDown={(event) => { if (event.key === "Enter") setSelected({ ...item, category_code: category }); if (event.key === " ") { event.preventDefault(); setSelectedIds((current) => { const next = new Set(current); next.has(item.transaction_id) ? next.delete(item.transaction_id) : next.add(item.transaction_id); return next; }); } }} onDoubleClick={() => setSelected({ ...item, category_code: category })}><td><input aria-label={`${item.merchant_display_name || item.counterparty} markieren`} type="checkbox" checked={selectedIds.has(item.transaction_id)} onChange={() => setSelectedIds((current) => { const next = new Set(current); next.has(item.transaction_id) ? next.delete(item.transaction_id) : next.add(item.transaction_id); return next; })} /></td><td>{date(item.booking_date)}</td><td><button className="table-link" onClick={() => setSelected({ ...item, category_code: category })}>{item.merchant_display_name || item.counterparty || "Unbekannter Anbieter"}</button></td><td>{item.description || item.normalized_description || "–"}</td><td><span className={`category-tag ${category === "UNCLASSIFIED" ? "warn" : ""}`}>{categoryLabel(category)}</span></td><td>{accountNames[item.account_id ?? ""] ?? item.account_id ?? "–"}</td><td className={`numeric amount ${Number(item.amount) >= 0 ? "positive-text" : ""}`}>{money(item.amount, item.currency)}</td><td><span className={`status-badge ${suggestion ? "paused" : category === "UNCLASSIFIED" ? "missed" : "confirmed"}`}>{suggestion ? "AI-Vorschlag offen" : category === "UNCLASSIFIED" ? "Kategorie offen" : "Kategorisiert"}</span></td></tr>; })}</tbody></table>{has_more && next_cursor && <footer className="table-pagination"><button className="secondary" onClick={() => setCursor(next_cursor)}>Weitere 50 laden</button></footer>}</section>
+      {selected && <TransactionSidePanel transaction={selected} onMerchantSaved={(name) => { setSelected((current) => current ? { ...current, merchant_display_name: name } : current); setRefresh((value) => value + 1); }} accountName={accountNames[selected.account_id ?? ""]} suggestion={suggestionByTransaction.get(selected.transaction_id)} categories={catalogue} onClose={() => setSelected(null)} onOpenImport={(exportId) => onNavigate("imports", { page: "imports", view: "detail", entity_id: exportId })} onSaved={(category) => { setCategoryOverrides((current) => ({ ...current, [selected.transaction_id]: category })); setSelected((current) => current ? { ...current, category_code: category } : current); setMessage("Entscheidung wurde gespeichert."); setRefresh((value) => value + 1); }} />}
     </>;
   }}</QueryBoundary>;
 }
 
-function TransactionSidePanel({ transaction, accountName, suggestion, categories, onClose, onOpenImport, onSaved }: { transaction: Transaction; accountName?: string; suggestion?: CategorySuggestionRow; categories: Category[]; onClose: () => void; onOpenImport: (exportId: string) => void; onSaved: (category: string) => void }) {
+function TransactionSidePanel({ transaction, accountName, suggestion, categories, onClose, onOpenImport, onSaved, onMerchantSaved }: { transaction: Transaction; accountName?: string; suggestion?: CategorySuggestionRow; categories: Category[]; onClose: () => void; onOpenImport: (exportId: string) => void; onSaved: (category: string) => void; onMerchantSaved: (name: string) => void }) {
   const close = useRef<HTMLButtonElement>(null);
-  const details = useFinanceQuery<Record<string, unknown>>("GetTransactionDetails", { transaction_id: transaction.transaction_id });
+  const [detailRefresh, setDetailRefresh] = useState(0);
+  const details = useFinanceQuery<Record<string, unknown>>("GetTransactionDetails", { transaction_id: transaction.transaction_id }, true, detailRefresh);
   const [category, setCategory] = useState(transaction.category_code);
   const [creating, setCreating] = useState(false);
   const [newCategory, setNewCategory] = useState("");
@@ -1383,7 +1421,13 @@ function TransactionSidePanel({ transaction, accountName, suggestion, categories
   };
   const reconciliation = (detail.reconciliation as Record<string, unknown> | undefined) ?? {};
   const eventHistory = (detail.event_history as Array<{ event_id?: string; sequence_number?: number; event_type: string; occurred_at: string }> | undefined) ?? [];
-  return <aside className="transaction-sidepanel" role="dialog" aria-modal="false" aria-labelledby="transaction-title" onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}><button ref={close} className="dialog-close" onClick={onClose} aria-label="Detailpanel schließen">×</button><span className="eyebrow">TRANSAKTION</span><div className="transaction-dialog-head"><div><h2 id="transaction-title">{transaction.counterparty || "Unbekannter Händler"}</h2><p>{transaction.description || transaction.normalized_description || "Keine Beschreibung"}</p></div><strong className="dialog-amount">{money(transaction.amount, transaction.currency)}</strong></div><dl className="transaction-facts compact"><div><dt>Datum</dt><dd>{date(transaction.booking_date)}</dd></div><div><dt>Konto</dt><dd>{accountName ?? transaction.account_id ?? "–"}</dd></div><div><dt>Händler</dt><dd>{transaction.counterparty || "–"}</dd></div><div><dt>Beschreibung</dt><dd>{transaction.description || transaction.normalized_description || "–"}</dd></div></dl><section className="sidepanel-section"><h3>Kategorie</h3><div className="sidepanel-category"><select aria-label="Kategorie" value={category} onChange={(event) => setCategory(event.target.value)}>{categoryOptions.map((item) => <option value={item.category_code} key={item.category_code}>{item.display_name}</option>)}</select><button className="primary small" disabled={busy || category === "UNCLASSIFIED"} onClick={() => saveCategory(false)}>Kategorie ändern</button><button className="secondary small" disabled={busy || category === "UNCLASSIFIED"} onClick={() => saveCategory(true)}>Regel erstellen</button><button className="text-button" onClick={() => setCreating((value) => !value)}>Neue Kategorie</button></div>{creating && <div className="new-category-row"><input aria-label="Name der neuen Kategorie" value={newCategory} onChange={(event) => setNewCategory(event.target.value)} /><button className="secondary small" onClick={addCategory}>Anlegen</button></div>}</section><section className="sidepanel-section ai-assist"><h3>AI-Vorschlag</h3>{suggestion ? <><p><strong>{categoryLabel(suggestion.category_code)}</strong> · {percent(suggestion.raw_confidence)}</p><small>Lokaler Vorschlag – erst deine Entscheidung wirkt fachlich.</small><div className="sidepanel-actions"><button className="primary small" disabled={busy} onClick={() => decideSuggestion("confirm")}>Bestätigen</button><button className="secondary small" disabled={busy || category === suggestion.category_code} onClick={() => decideSuggestion("correct")}>Korrigieren</button><button className="secondary small" disabled={busy} onClick={() => decideSuggestion("reject")}>Ablehnen</button></div></> : <p>Kein offener AI-Vorschlag.</p>}</section>{feedback && <div className="toast compact" role="status">{feedback}</div>}<section className="sidepanel-section"><h3>Relationen</h3><dl className="transaction-facts compact"><div><dt>Dublette</dt><dd>{relationStatusLabel(String(reconciliation.duplicate_status ?? transaction.duplicate_status ?? "NONE"))}</dd></div><div><dt>Transfer</dt><dd>{relationStatusLabel(String(reconciliation.transfer_status ?? transaction.transfer_status ?? "NONE"))}</dd></div><div><dt>Rückerstattung</dt><dd>{relationStatusLabel(String(reconciliation.refund_status ?? transaction.refund_status ?? "NONE"))}</dd></div></dl><small>Sicherheitskritische Relationen können hier nicht gesammelt geändert werden.</small></section><section className="sidepanel-section"><h3>Importquelle</h3>{transaction.export_id ? <button className="secondary small" onClick={() => onOpenImport(transaction.export_id!)}>Import öffnen</button> : <p>Keine Importquelle hinterlegt.</p>}</section><section className="sidepanel-section"><details open><summary>Audit · {eventHistory.length} Ereignisse</summary><div className="sidepanel-audit">{eventHistory.map((event, index) => <div key={event.event_id ?? `${event.sequence_number ?? index}-${event.event_type}`}><strong>{eventLabel(event.event_type).title}</strong><small>{date(event.occurred_at)}</small></div>)}</div></details></section></aside>;
+  return <aside className="transaction-sidepanel" role="dialog" aria-modal="false" aria-labelledby="transaction-title" onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}><button ref={close} className="dialog-close" onClick={onClose} aria-label="Detailpanel schließen">×</button><span className="eyebrow">TRANSAKTION</span><div className="transaction-dialog-head"><div><h2 id="transaction-title">{String(detail.merchant_display_name || transaction.merchant_display_name || transaction.counterparty || "Unbekannter Anbieter")}</h2><p>{transaction.description || transaction.normalized_description || "Keine Beschreibung"}</p></div><strong className="dialog-amount">{money(transaction.amount, transaction.currency)}</strong></div><dl className="transaction-facts compact"><div><dt>Datum</dt><dd>{date(transaction.booking_date)}</dd></div><div><dt>Konto</dt><dd>{accountName ?? transaction.account_id ?? "–"}</dd></div><div><dt>Händler</dt><dd>{transaction.counterparty || "–"}</dd></div><div><dt>Beschreibung</dt><dd>{transaction.description || transaction.normalized_description || "–"}</dd></div></dl>{typeof detail.merchant_name_decision_id === "string" && typeof detail.merchant_display_name === "string" && <ConfirmedMerchantNameEditor
+    key={detail.merchant_name_decision_id}
+    transactionId={transaction.transaction_id}
+    decisionId={detail.merchant_name_decision_id}
+    name={detail.merchant_display_name}
+    onSaved={(name) => { onMerchantSaved(name); setDetailRefresh((value) => value + 1); setFeedback("Anbietername gespeichert."); }}
+  />}<section className="sidepanel-section"><h3>Kategorie</h3><div className="sidepanel-category"><select aria-label="Kategorie" value={category} onChange={(event) => setCategory(event.target.value)}>{categoryOptions.map((item) => <option value={item.category_code} key={item.category_code}>{item.display_name}</option>)}</select><button className="primary small" disabled={busy || category === "UNCLASSIFIED"} onClick={() => saveCategory(false)}>Kategorie ändern</button><button className="secondary small" disabled={busy || category === "UNCLASSIFIED"} onClick={() => saveCategory(true)}>Regel erstellen</button><button className="text-button" onClick={() => setCreating((value) => !value)}>Neue Kategorie</button></div>{creating && <div className="new-category-row"><input aria-label="Name der neuen Kategorie" value={newCategory} onChange={(event) => setNewCategory(event.target.value)} /><button className="secondary small" onClick={addCategory}>Anlegen</button></div>}</section><section className="sidepanel-section ai-assist"><h3>AI-Vorschlag</h3>{suggestion ? <><p><strong>{categoryLabel(suggestion.category_code)}</strong> · {percent(suggestion.raw_confidence)}</p><small>Lokaler Vorschlag – erst deine Entscheidung wirkt fachlich.</small><div className="sidepanel-actions"><button className="primary small" disabled={busy} onClick={() => decideSuggestion("confirm")}>Bestätigen</button><button className="secondary small" disabled={busy || category === suggestion.category_code} onClick={() => decideSuggestion("correct")}>Korrigieren</button><button className="secondary small" disabled={busy} onClick={() => decideSuggestion("reject")}>Ablehnen</button></div></> : <p>Kein offener AI-Vorschlag.</p>}</section>{feedback && <div className="toast compact" role="status">{feedback}</div>}<section className="sidepanel-section"><h3>Relationen</h3><dl className="transaction-facts compact"><div><dt>Dublette</dt><dd>{relationStatusLabel(String(reconciliation.duplicate_status ?? transaction.duplicate_status ?? "NONE"))}</dd></div><div><dt>Transfer</dt><dd>{relationStatusLabel(String(reconciliation.transfer_status ?? transaction.transfer_status ?? "NONE"))}</dd></div><div><dt>Rückerstattung</dt><dd>{relationStatusLabel(String(reconciliation.refund_status ?? transaction.refund_status ?? "NONE"))}</dd></div></dl><small>Sicherheitskritische Relationen können hier nicht gesammelt geändert werden.</small></section><section className="sidepanel-section"><h3>Importquelle</h3>{transaction.export_id ? <button className="secondary small" onClick={() => onOpenImport(transaction.export_id!)}>Import öffnen</button> : <p>Keine Importquelle hinterlegt.</p>}</section><section className="sidepanel-section"><details open><summary>Audit · {eventHistory.length} Ereignisse</summary><div className="sidepanel-audit">{eventHistory.map((event, index) => <div key={event.event_id ?? `${event.sequence_number ?? index}-${event.event_type}`}><strong>{eventLabel(event.event_type).title}</strong><small>{date(event.occurred_at)}</small></div>)}</div></details></section></aside>;
 }
 
 type CategorySuggestionRow = {
@@ -1400,22 +1444,30 @@ const reasonLabels: Record<string, string> = {
   AMBIGUOUS_DESCRIPTION: "Mehrdeutiger Buchungstext", INSUFFICIENT_INFORMATION: "Wenige Informationen",
 };
 
-function Categories({ month, initialTab, focusId, initialPeriodScope = false }: { month: string; initialTab?: string; focusId?: string; initialPeriodScope?: boolean }) {
-  const initialCategoryTab = (["overview", "manage", "suggestions", "rules"] as string[]).includes(initialTab ?? "") ? initialTab as "overview" | "manage" | "suggestions" | "rules" : "overview";
-  const [tab, setTab] = useState<"overview" | "manage" | "suggestions" | "rules">(initialCategoryTab);
+function Categories({ month, view: tab, focusId, initialPeriodScope = false }: { month: string; view: "overview" | "manage" | "suggestions" | "rules"; focusId?: string; initialPeriodScope?: boolean }) {
+  const [reviewKind, setReviewKind] = useState<"CATEGORY" | "MERCHANT">("CATEGORY");
   const [confidence, setConfidence] = useState<"all" | "high" | "medium" | "low">("all");
   const [suggestionScope, setSuggestionScope] = useState<"all" | "period">(initialPeriodScope ? "period" : "all");
   const [refresh, setRefresh] = useState(0);
   const [message, setMessage] = useState("");
+  const refreshSuggestions = useCallback(() => setRefresh((value) => value + 1), []);
   const [selected, setSelected] = useState<Record<string, string>>({});
   const [remember, setRemember] = useState<Record<string, boolean>>({});
   const [resolvedSuggestionIds, setResolvedSuggestionIds] = useState<Set<string>>(new Set());
   const breakdown = useFinanceQuery<{ categories: Record<string, { category_code: string; effective_expense: string; transaction_count: number }> }>("GetCategoryBreakdown", { month, refresh }, tab === "overview");
   const summary = useFinanceQuery<{ unclassified_count: number; pending_count: number; confirmed_today_count: number; corrected_count: number; stale_count: number }>("GetCategorySuggestionReviewSummary", { refresh });
   const confidenceFilter = confidence === "high" ? { confidence_min: 0.95 } : confidence === "medium" ? { confidence_min: 0.9, confidence_max: 0.949999 } : confidence === "low" ? { confidence_max: 0.899999 } : {};
-  const suggestions = useFinanceQuery<{ suggestions: CategorySuggestionRow[]; has_more?: boolean }>("ListPendingCategorySuggestions", { ...(suggestionScope === "period" ? { period: month } : {}), ...confidenceFilter, limit: 200, refresh }, tab === "suggestions");
+  const suggestionPeriod = suggestionScope === "period" ? { period: month } : {};
+  const suggestions = useFinanceQuery<{ suggestions: CategorySuggestionRow[]; has_more?: boolean }>(
+    "ListPendingCategorySuggestions", { ...suggestionPeriod, ...confidenceFilter, limit: 200 },
+    tab === "suggestions", refresh, true,
+  );
+  const merchantSuggestions = useFinanceQuery<{ suggestions: MerchantSuggestion[] }>(
+    "ListPendingMerchantNameSuggestions", suggestionPeriod, tab === "suggestions", refresh, true,
+  );
   const rules = useFinanceQuery<{ rules: Array<{ rule_id: string; field: string; value: string; category_code: string; source: string }> }>("ListClassificationRules", { refresh }, tab === "rules");
   const catalogue = useFinanceQuery<CategoryList>("ListCategories", { refresh }, tab === "manage");
+  const localModel = useFinanceQuery<LocalModelStatus>("GetLocalModelStatus", {}, tab === "suggestions");
   const decide = async (item: CategorySuggestionRow, action: "confirm" | "correct" | "reject") => {
     setMessage("");
     let decisionCommitted = false;
@@ -1445,13 +1497,42 @@ function Categories({ month, initialTab, focusId, initialPeriodScope = false }: 
     }
   };
   return <>
-    <div className="tabs" role="tablist" aria-label="Kategorien"><button role="tab" aria-selected={tab === "overview"} onClick={() => setTab("overview")}>Übersicht</button><button role="tab" aria-selected={tab === "manage"} onClick={() => setTab("manage")}>Verwalten</button><button role="tab" aria-selected={tab === "suggestions"} onClick={() => setTab("suggestions")}>Vorschläge <span className="tab-count">{summary.envelope?.data.pending_count ?? 0}</span></button><button role="tab" aria-selected={tab === "rules"} onClick={() => setTab("rules")}>Regeln</button></div>
     {message && <div className="toast" role="status">{message}</div>}
     {focusId && tab === "suggestions" && <div className="toast compact" role="status">Die offenen AI-Vorschläge wurden für die ausgewählte Prüfung geöffnet.</div>}
     {focusId && tab === "manage" && <div className="toast compact" role="status">Die Kategorie „{categoryLabel(focusId)}“ wurde aus der Kontotransaktion geöffnet.</div>}
     {tab === "overview" && <QueryBoundary result={breakdown}>{({ categories }) => { const rows = Object.values(categories).sort((a, b) => Number(b.effective_expense) - Number(a.effective_expense)); const total = rows.reduce((sum, item) => sum + Number(item.effective_expense), 0); return <><section className="suggestion-summary"><Metric label="Unklassifiziert" value={String(summary.envelope?.data.unclassified_count ?? 0)} tone="warn" note="manuell oder per Vorschlag prüfbar" /><Metric label="AI-Vorschläge offen" value={String(summary.envelope?.data.pending_count ?? 0)} tone="accent" note="keine automatische Wirkung" /><Metric label="Heute bestätigt" value={String(summary.envelope?.data.confirmed_today_count ?? 0)} tone="positive" note="durch Nutzerentscheidung" /><Metric label="Korrekturen" value={String(summary.envelope?.data.corrected_count ?? 0)} tone="ink" note="AI-Vorschlag geändert" /></section><section className="section-intro"><div><h2>Ausgaben nach Kategorien</h2><p>Nur bestätigte Klassifikationen; offene AI-Vorschläge verändern diese Auswertung nicht.</p></div><strong className="section-total">{money(String(total))}<small>effektive Ausgaben</small></strong></section><section className="panel category-list">{rows.map((item, index) => <div className="category-row" key={item.category_code}><span className={`category-symbol color-${index % 5}`}>{item.category_code.slice(0, 2)}</span><div><strong>{categoryLabel(item.category_code)}</strong><small>{item.transaction_count} Buchungen</small></div><div className="bar"><span style={{ width: `${Math.max(4, total ? Number(item.effective_expense) / total * 100 : 0)}%` }} /></div><strong>{money(item.effective_expense)}</strong></div>)}</section></>; }}</QueryBoundary>}
     {tab === "manage" && <QueryBoundary result={catalogue}>{({ categories }) => <CategoryManagement categories={categories.map(normalizeCategory)} onChanged={() => setRefresh((value) => value + 1)} onMessage={setMessage} />}</QueryBoundary>}
-    {tab === "suggestions" && <><section className="section-intro"><div><h2>AI-Kategorievorschläge prüfen</h2><p>Vorschläge des lokalen Modells werden erst durch deine Bestätigung oder Korrektur fachlich wirksam.</p></div><span className="privacy-badge">Lokal · kein Auto-Accept</span></section><div className="suggestion-toolbar"><div className="suggestion-filters" role="group" aria-label="Zeitraum der Vorschläge"><button className={suggestionScope === "all" ? "active" : ""} onClick={() => setSuggestionScope("all")}>Alle offenen ({summary.envelope?.data.pending_count ?? 0})</button><button className={suggestionScope === "period" ? "active" : ""} onClick={() => setSuggestionScope("period")}>Nur {monthLabel(month)}</button></div><div className="suggestion-filters" role="group" aria-label="Modell-Confidence filtern">{([['all','Alle Confidence-Werte'],['high','> 95 %'],['medium','90–95 %'],['low','< 90 %']] as const).map(([value, text]) => <button key={value} className={confidence === value ? "active" : ""} onClick={() => setConfidence(value)}>{text}</button>)}</div></div><QueryBoundary result={suggestions} renderEmpty>{({ suggestions: rows }) => { const visibleRows = rows.filter((item) => !resolvedSuggestionIds.has(item.suggestion_id)); const orderedRows = focusId ? [...visibleRows].sort((left, right) => Number(right.suggestion_id === focusId) - Number(left.suggestion_id === focusId)) : visibleRows; return <section className="suggestion-review-list">{orderedRows.length === 0 ? <div className="panel empty-state"><strong>{suggestionScope === "period" ? `Keine offenen Vorschläge im ${monthLabel(month)}` : "Keine offenen Vorschläge"}</strong><p>{suggestionScope === "period" ? "Wechsle zu „Alle offenen“, um Vorschläge aus anderen Zeiträumen zu prüfen." : "Manuelle Kategorisierung und bestehende Regeln bleiben jederzeit verfügbar."}</p></div> : orderedRows.map((item) => <article className={`panel suggestion-review-card ${item.suggestion_id === focusId ? "focused" : ""}`} key={item.suggestion_id}><div className="suggestion-transaction"><div><span className="eyebrow">LOKALES MODELL</span><h3>{item.merchant || "Unbekannter Anbieter"}</h3><p>{item.description || "Keine Beschreibung"}</p></div><strong className="amount">{money(item.amount, item.currency)}</strong></div><div className="suggestion-proposal"><div><small>Vorgeschlagene Kategorie</small><strong>{categoryLabel(item.category_code)}</strong></div><div><small>Modell-Confidence</small><strong>{percent(item.raw_confidence)}</strong></div><div><small>Modell</small><strong>{item.model_id} {item.model_version}</strong></div></div><details><summary>Details zum Vorschlag</summary><div className="suggestion-details"><div><h4>Begründungsmerkmale</h4><ul>{item.reason_codes.map((reason) => <li key={reason}>{reasonLabels[reason] ?? label(reason)}</li>)}</ul></div><div><h4>Alternativen</h4>{item.alternatives.map((alternative) => <p key={alternative.category_code}><span>{categoryLabel(alternative.category_code)}</span><b>{percent(alternative.confidence)}</b></p>)}</div></div>{item.historical_accuracy ? <p className="calibration-note">Historische Genauigkeit dieses Modells ab {Number(item.historical_accuracy.threshold) * 100} %: <strong>{percent(item.historical_accuracy.accuracy)}</strong> bei {item.historical_accuracy.sample_count} Fällen</p> : <p className="calibration-note">Noch nicht genügend lokale Vergleichsdaten.</p>}</details><div className="suggestion-decision"><select aria-label={`Kategorie für ${item.merchant}`} value={selected[item.suggestion_id] ?? item.category_code} onChange={(event) => setSelected((current) => ({ ...current, [item.suggestion_id]: event.target.value }))}>{Array.from(new Set([item.category_code, ...item.alternatives.map((alternative) => alternative.category_code)])).map((code) => <option key={code} value={code}>{categoryLabel(code)}</option>)}</select><label><input type="checkbox" checked={remember[item.suggestion_id] ?? false} onChange={(event) => setRemember((current) => ({ ...current, [item.suggestion_id]: event.target.checked }))} /> Für ähnliche Transaktionen merken</label><div><button className="primary small" onClick={() => decide(item, (selected[item.suggestion_id] ?? item.category_code) === item.category_code ? "confirm" : "correct")}>{(selected[item.suggestion_id] ?? item.category_code) === item.category_code ? "Bestätigen" : "Geänderte Kategorie übernehmen"}</button><button className="secondary small" onClick={() => decide(item, "reject")}>Ablehnen</button></div></div></article>)}</section>; }}</QueryBoundary></>}
+    {tab === "suggestions" && <>
+      <LocalSuggestionRunPanel key={month} month={month} monthLabel={monthLabel(month)}
+        ready={localModel.envelope?.data.status === "READY" && localModel.envelope.data.category_suggestions === true}
+        onChanged={refreshSuggestions} />
+      <div className="suggestion-toolbar">
+        <div className="suggestion-filters" role="group" aria-label="Art des Vorschlags">
+          <button className={reviewKind === "CATEGORY" ? "active" : ""} aria-pressed={reviewKind === "CATEGORY"}
+            onClick={() => setReviewKind("CATEGORY")}>Kategorien</button>
+          <button className={reviewKind === "MERCHANT" ? "active" : ""} aria-pressed={reviewKind === "MERCHANT"}
+            onClick={() => setReviewKind("MERCHANT")}>Anbieternamen</button>
+        </div>
+        <div className="suggestion-filters" role="group" aria-label="Zeitraum der Vorschläge">
+          <button className={suggestionScope === "all" ? "active" : ""} onClick={() => setSuggestionScope("all")}>
+            {reviewKind === "CATEGORY" ? `Alle offenen (${summary.envelope?.data.pending_count ?? 0})` : "Alle offenen"}
+          </button>
+          <button className={suggestionScope === "period" ? "active" : ""} onClick={() => setSuggestionScope("period")}>Nur {monthLabel(month)}</button>
+        </div>
+      </div>
+    </>}
+    {tab === "suggestions" && reviewKind === "CATEGORY" && <>
+      <section className="section-intro"><div><h2>AI-Kategorievorschläge prüfen</h2><p>Bestätige, korrigiere oder verwerfe die lokalen Vorschläge.</p></div><span className="privacy-badge">Lokal · kein Auto-Accept</span></section>
+      <div className="suggestion-toolbar"><div className="suggestion-filters" role="group" aria-label="Modell-Confidence filtern">{([['all','Alle Confidence-Werte'],['high','> 95 %'],['medium','90–95 %'],['low','< 90 %']] as const).map(([value, text]) => <button key={value} className={confidence === value ? "active" : ""} onClick={() => setConfidence(value)}>{text}</button>)}</div></div>
+      <QueryBoundary result={suggestions} renderEmpty>{({ suggestions: rows }) => { const visibleRows = rows.filter((item) => !resolvedSuggestionIds.has(item.suggestion_id)); const orderedRows = focusId ? [...visibleRows].sort((left, right) => Number(right.suggestion_id === focusId) - Number(left.suggestion_id === focusId)) : visibleRows; return <section className="suggestion-review-list">{orderedRows.length === 0 ? <div className="panel empty-state"><strong>{suggestionScope === "period" ? `Keine offenen Vorschläge im ${monthLabel(month)}` : "Keine offenen Vorschläge"}</strong><p>{suggestionScope === "period" ? "Wechsle zu „Alle offenen“, um Vorschläge aus anderen Zeiträumen zu prüfen." : "Manuelle Kategorisierung und bestehende Regeln bleiben jederzeit verfügbar."}</p></div> : orderedRows.map((item) => <article className={`panel suggestion-review-card ${item.suggestion_id === focusId ? "focused" : ""}`} key={item.suggestion_id}><div className="suggestion-transaction"><div><span className="eyebrow">LOKALES MODELL</span><h3>{item.merchant || "Unbekannter Anbieter"}</h3><p>{item.description || "Keine Beschreibung"}</p></div><strong className="amount">{money(item.amount, item.currency)}</strong></div><div className="suggestion-proposal"><div><small>Vorgeschlagene Kategorie</small><strong>{categoryLabel(item.category_code)}</strong></div><div><small>Modell-Confidence</small><strong>{percent(item.raw_confidence)}</strong></div><div><small>Modell</small><strong>{item.model_id} {item.model_version}</strong></div></div><details><summary>Details zum Vorschlag</summary><div className="suggestion-details"><div><h4>Begründungsmerkmale</h4><ul>{item.reason_codes.map((reason) => <li key={reason}>{reasonLabels[reason] ?? label(reason)}</li>)}</ul></div><div><h4>Alternativen</h4>{item.alternatives.map((alternative) => <p key={alternative.category_code}><span>{categoryLabel(alternative.category_code)}</span><b>{percent(alternative.confidence)}</b></p>)}</div></div>{item.historical_accuracy ? <p className="calibration-note">Historische Genauigkeit dieses Modells ab {Number(item.historical_accuracy.threshold) * 100} %: <strong>{percent(item.historical_accuracy.accuracy)}</strong> bei {item.historical_accuracy.sample_count} Fällen</p> : <p className="calibration-note">Noch nicht genügend lokale Vergleichsdaten.</p>}</details><div className="suggestion-decision"><select aria-label={`Kategorie für ${item.merchant}`} value={selected[item.suggestion_id] ?? item.category_code} onChange={(event) => setSelected((current) => ({ ...current, [item.suggestion_id]: event.target.value }))}>{Array.from(new Set([item.category_code, ...item.alternatives.map((alternative) => alternative.category_code)])).map((code) => <option key={code} value={code}>{categoryLabel(code)}</option>)}</select><label><input type="checkbox" checked={remember[item.suggestion_id] ?? false} onChange={(event) => setRemember((current) => ({ ...current, [item.suggestion_id]: event.target.checked }))} /> Für ähnliche Transaktionen merken</label><div><button className="primary small" onClick={() => decide(item, (selected[item.suggestion_id] ?? item.category_code) === item.category_code ? "confirm" : "correct")}>{(selected[item.suggestion_id] ?? item.category_code) === item.category_code ? "Bestätigen" : "Geänderte Kategorie übernehmen"}</button><button className="secondary small" onClick={() => decide(item, "reject")}>Ablehnen</button></div></div></article>)}</section>; }}</QueryBoundary></>}
+    {tab === "suggestions" && reviewKind === "MERCHANT" && <section className="merchant-name-suggestions" aria-label="Anbieternamen prüfen">
+      <h2>Anbieternamen prüfen</h2>
+      <QueryBoundary result={merchantSuggestions} renderEmpty>{({ suggestions: names }) =>
+        names.length === 0 ? <p>Keine offenen Namensvorschläge in diesem Zeitraum.</p>
+          : names.map((name) => <MerchantNameReview key={name.suggestion_id} suggestion={name}
+            onChanged={refreshSuggestions} />)
+      }</QueryBoundary>
+    </section>}
     {tab === "rules" && <><section className="section-intro"><div><h2>Deterministische Regeln</h2><p>Nutzerregeln haben Vorrang vor dem lokalen Modell und vermeiden wiederholte AI-Aufrufe.</p></div></section><QueryBoundary result={rules}>{({ rules: rows }) => <section className="panel table-panel"><table><thead><tr><th>Merkmal</th><th>Wert</th><th>Kategorie</th><th>Quelle</th></tr></thead><tbody>{rows.map((rule) => <tr key={rule.rule_id}><td>{label(rule.field)}</td><td>{rule.value}</td><td>{categoryLabel(rule.category_code)}</td><td>{rule.source === "USER_FROM_AI_SUGGESTION" ? "Nutzer · aus AI-Vorschlag" : "Nutzer"}</td></tr>)}</tbody></table></section>}</QueryBoundary></>}
   </>;
 }
@@ -1551,21 +1632,23 @@ const REVIEW_LABELS: Record<ReviewType, string> = {
 function Workspace({ inbox, focusAccountId, onOpen }: { inbox: QueryResult<ReviewInbox>; focusAccountId?: string; onOpen: (target: ReviewItem["action_target"]) => void }) {
   const [filter, setFilter] = useState<ReviewType | "ALL">("ALL");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const data = inbox.envelope?.data;
-  const accountItems = data?.items.filter((item) => !focusAccountId || item.account_ids.includes(focusAccountId)) ?? [];
-  const items = accountItems.filter((item) => filter === "ALL" || item.review_type === filter);
-  const visibleCounts = (Object.keys(REVIEW_LABELS) as ReviewType[]).reduce((counts, type) => ({ ...counts, [type]: focusAccountId ? accountItems.filter((item) => item.review_type === type).length : data?.items_by_type[type] ?? 0 }), {} as Record<ReviewType, number>);
-  const totalOpen = focusAccountId ? accountItems.length : data?.total_open ?? 0;
-  const affectedAccounts = new Set(accountItems.flatMap((item) => item.account_ids)).size;
-  const urgent = accountItems.filter((item) => item.severity === "ERROR").length;
-  const boundary = { ...inbox, state: inbox.state === "EMPTY" ? "READY" as const : inbox.state };
+  const scoped = useFinanceQuery<ReviewInbox>("GetReviewInbox", { limit: 200, ...(filter !== "ALL" ? { review_type: filter } : {}), ...(focusAccountId ? { account_id: focusAccountId } : {}) });
+  const globalData = inbox.envelope?.data;
+  const data = scoped.envelope?.data;
+  const items = data?.items ?? [];
+  const visibleCounts = (Object.keys(REVIEW_LABELS) as ReviewType[]).reduce((counts, type) => ({ ...counts, [type]: focusAccountId ? (filter === type ? data?.total_open ?? 0 : globalData?.items.filter((item) => item.account_ids.includes(focusAccountId) && item.review_type === type).length ?? 0) : globalData?.items_by_type[type] ?? 0 }), {} as Record<ReviewType, number>);
+  const totalOpen = focusAccountId ? (filter === "ALL" ? data?.total_open ?? 0 : globalData?.items.filter((item) => item.account_ids.includes(focusAccountId)).length ?? 0) : globalData?.total_open ?? 0;
+  const globalItems = globalData?.items ?? [];
+  const affectedAccounts = new Set(globalItems.filter((item) => !focusAccountId || item.account_ids.includes(focusAccountId)).flatMap((item) => item.account_ids)).size;
+  const urgent = focusAccountId ? globalItems.filter((item) => item.account_ids.includes(focusAccountId) && item.severity === "ERROR").length : globalData?.severity.ERROR ?? 0;
+  const boundary = { ...scoped, state: scoped.state === "EMPTY" ? "READY" as const : scoped.state };
   const selected = items.find((item) => item.review_id === selectedId) ?? items[0] ?? null;
   return <QueryBoundary result={boundary}>{() => <>
     <section className={`panel workspace-status ${totalOpen > 0 ? "attention" : "complete"}`} aria-label="Arbeitsstand"><span className="workspace-status-icon" aria-hidden="true">{totalOpen > 0 ? "!" : "✓"}</span><div><span className="eyebrow">ARBEITSSTAND</span><h3>{totalOpen > 0 ? `${totalOpen} Aufgaben benötigen Aufmerksamkeit` : "Alles ist geprüft"}</h3><p>{focusAccountId ? "Gefiltert auf das ausgewählte Konto." : "Die Aufgaben werden direkt aus den vorhandenen Finance-Projektionen aufgebaut."}</p></div><dl className="workspace-status-metrics"><div><dt>Offene Aufgaben</dt><dd>{totalOpen}</dd></div><div><dt>Betroffene Konten</dt><dd>{affectedAccounts}</dd></div><div><dt>Dringend</dt><dd>{urgent}</dd></div></dl></section>
     <div className="workspace-inbox-filters" role="group" aria-label="Aufgaben filtern"><button className={filter === "ALL" ? "active" : ""} onClick={() => setFilter("ALL")}>Alle · {totalOpen}</button>{(Object.keys(REVIEW_LABELS) as ReviewType[]).map((type) => <button key={type} className={filter === type ? "active" : ""} onClick={() => setFilter(filter === type ? "ALL" : type)}>{REVIEW_LABELS[type]} <span>{visibleCounts[type]}</span></button>)}</div>
     <div className={`workspace-inbox-split ${selected ? "detail-open" : ""}`}>
       <section className="panel workspace-inbox-list" aria-label="Offene Aufgaben">
-        <header><strong>{items.length} {items.length === 1 ? "offene Aufgabe" : "offene Aufgaben"}</strong><span>{focusAccountId ? "Ausgewähltes Konto" : "Alle Konten"}</span></header>
+        <header><strong>{data?.has_more ? `${items.length} von ${data.total_open}` : items.length} {items.length === 1 ? "offene Aufgabe" : "offene Aufgaben"}</strong><span>{focusAccountId ? "Ausgewähltes Konto" : filter === "ALL" ? "Alle Konten" : REVIEW_LABELS[filter]}</span></header>
         {items.length === 0 ? <div className="page-state workspace-empty"><span className="empty-icon">✓</span><h3>Alles erledigt</h3><p>In diesem Bereich sind keine offenen Aufgaben vorhanden.</p></div> : <><div className="workspace-inbox-columns"><span>Typ</span><span>Aufgabe</span><span>Status</span><span>Aktion</span></div>{items.map((item) => <button className={`workspace-inbox-row ${selected?.review_id === item.review_id ? "selected" : ""}`} key={item.review_id} onClick={() => setSelectedId(item.review_id)}><span className={`task-kind ${item.severity.toLowerCase()}`}>{REVIEW_LABELS[item.review_type]}</span><span><strong>{item.title}</strong><small>{item.description}</small></span><span className={`status-badge ${item.severity === "ERROR" ? "missed" : item.severity === "WARNING" ? "paused" : "confirmed"}`}>{item.severity === "ERROR" ? "Dringend" : item.severity === "WARNING" ? "Prüfung offen" : "Hinweis"}</span><b>Öffnen →</b></button>)}</>}
       </section>
       {selected && <aside className="workspace-review-detail" aria-label="Aufgabendetail"><header><div><span className="eyebrow">AUFGABENDETAIL</span><h2>{REVIEW_LABELS[selected.review_type]}</h2></div><button className="dialog-close" onClick={() => setSelectedId(null)} aria-label="Detail schließen">×</button></header><div className="workspace-review-detail-body"><span className={`status-badge ${selected.severity === "ERROR" ? "missed" : selected.severity === "WARNING" ? "paused" : "confirmed"}`}>{selected.severity === "ERROR" ? "Dringend" : selected.severity === "WARNING" ? "Prüfung offen" : "Hinweis"}</span><h3>{selected.title}</h3><p>{selected.description}</p><dl><div><dt>Zeitraum</dt><dd>{monthLabel(reviewMonth(selected))}</dd></div><div><dt>Betroffene Konten</dt><dd>{selected.account_ids.length || "–"}</dd></div><div><dt>Erstellt</dt><dd>{date(selected.created_at)}</dd></div></dl><details><summary>Technische Details</summary><code>{selected.entity_type} · {selected.entity_id}</code></details></div><footer><button className="primary" onClick={() => onOpen(selected.action_target)}>Aufgabe bearbeiten →</button></footer></aside>}
@@ -1600,7 +1683,33 @@ function CalibrationComparison({ data }: { data?: CategoryEvaluationSummary }) {
   </article>;
 }
 
-function Settings({ manifest }: { manifest: CapabilityManifest }) {
+type TemporalCategoryReport = {
+  status: "NO_COMPLETED_RUN" | "COMPLETED";
+  model_id?: string;
+  model_version?: string;
+  total?: number;
+  failed?: number;
+  cohorts?: Array<{ cohort: string; sample_count: number; accuracy: number | null; lower_bound: number | null }>;
+};
+
+const temporalCohortLabels: Record<string, string> = {
+  ALL: "Alle bewerteten Fälle",
+  WITH_MEMORY: "Mit früheren Beispielen",
+  WITHOUT_MEMORY: "Ohne frühere Beispiele",
+  CONFIDENCE_BELOW_90: "Modellwert unter 90 %",
+  CONFIDENCE_90_TO_97: "Modellwert 90 % bis unter 97 %",
+  CONFIDENCE_FROM_97: "Modellwert ab 97 %",
+};
+
+function Settings({ manifest, month }: { manifest: CapabilityManifest; month: string }) {
+  const aiJobs = useLocalAIJobs();
+  const evaluationJob = aiJobs.jobs.find((job) => job.kind === "EVALUATION"
+    && ["RUNNING", "PAUSED", "INTERRUPTED"].includes(job.status));
+  const completedEvaluation = aiJobs.jobs.find((job) => job.kind === "EVALUATION" && job.status === "COMPLETED")?.run_id;
+  const [holdoutMonth, setHoldoutMonth] = useState(month);
+  const holdout = useFinanceQuery<TemporalCategoryReport>("GetTemporalCategoryEvaluation", {
+    month: holdoutMonth, refresh: completedEvaluation,
+  });
   const result = useFinanceQuery<RuntimeSecurityStatus>("GetRuntimeSecurityStatus");
   const backups = useFinanceQuery<{ backups: BackupRecord[] }>("ListBackups");
   const integrity = useFinanceQuery<StoreIntegrity>("GetStoreIntegrity");
@@ -1608,9 +1717,11 @@ function Settings({ manifest }: { manifest: CapabilityManifest }) {
   const migrations = useFinanceQuery<MigrationStatus>("GetMigrationStatus");
   const [localModelRefresh, setLocalModelRefresh] = useState(0);
   const localModel = useFinanceQuery<LocalModelStatus>("GetLocalModelStatus", { refresh: localModelRefresh });
+  const [providerMonth, setProviderMonth] = useState(month);
+  const providerReport = useFinanceQuery<ProviderMemoryReport>("GetProviderMemoryReport", { period: providerMonth });
   const [shadowRefresh, setShadowRefresh] = useState(0);
-  const shadow = useFinanceQuery<{ enabled: boolean; predictions: number; evaluated: number; pending_ground_truth: number; local_model: LocalModelStatus }>("GetCategoryShadowStatus", { refresh: shadowRefresh });
-  const evaluation = useFinanceQuery<CategoryEvaluationSummary>("GetCategoryEvaluationSummary", { refresh: shadowRefresh });
+  const shadow = useFinanceQuery<{ enabled: boolean; predictions: number; evaluated: number; pending_ground_truth: number; local_model: LocalModelStatus }>("GetCategoryShadowStatus", { refresh: [shadowRefresh, completedEvaluation] });
+  const evaluation = useFinanceQuery<CategoryEvaluationSummary>("GetCategoryEvaluationSummary", { refresh: [shadowRefresh, completedEvaluation] });
   const evaluationPreview = useFinanceQuery<{ eligible_transaction_count: number; processing_location: string; network_egress: string }>("PreviewCategoryEvaluationRun", { refresh: shadowRefresh });
   const [message, setMessage] = useState("");
   const [technicalError, setTechnicalError] = useState<{ code: string; requestId: string } | null>(null);
@@ -1659,8 +1770,34 @@ function Settings({ manifest }: { manifest: CapabilityManifest }) {
     {message && <div className="toast" role="status">{message}{technicalError && <details className="audit-technical"><summary>Technische Details</summary><small>Fehlercode: <code>{technicalError.code}</code><br />Anfrage: <code>{technicalError.requestId}</code></small></details>}</div>}
     <section className="recovery-grid">
       <article className="panel recovery-card"><span className={`recovery-icon ${localModel.envelope?.data.status === "READY" ? "ok" : "warn"}`}>{localModel.envelope?.data.status === "READY" ? "✓" : "AI"}</span><div><h3>Lokale AI</h3><p>Verifiziertes GGUF-Modell über llama.cpp. Verarbeitung ausschließlich auf diesem Gerät.</p><strong>{localModel.envelope?.data.status === "READY" ? "Bereit" : localModel.envelope?.data.status === "LOADING_MODEL" ? "Modell wird geladen" : localModel.envelope?.data.status === "AI_UNAVAILABLE" ? "Nicht verfügbar" : "Nicht eingerichtet"}</strong><small>Runtime: {runtimeSummary.version} · Integrität {runtimeSummary.integrity}</small><small>{localModel.envelope?.data.model ? `${localModel.envelope.data.model.model_id} · ${localModel.envelope.data.model.model_version}` : "PRIVATE_LOCAL · Netzwerk blockiert"}</small><small>{runtimeFile?.display_name ?? "Noch keine Runtime gewählt"} · {modelFile?.display_name ?? "Noch kein GGUF gewählt"} · {modelManifest?.display_name ?? "kein Manifest gewählt"}</small></div><div className="card-actions"><button className="secondary small" disabled={Boolean(busy)} onClick={chooseRuntime}>llama.cpp wählen</button><button className="primary small" disabled={!runtimeFile || Boolean(busy)} onClick={() => run("RegisterLocalAIRuntime", { runtime_file_reference: runtimeFile?.file_ref }, "llama.cpp wurde geprüft und lokal registriert.")}>Runtime registrieren</button><button className="secondary small" disabled={Boolean(busy)} onClick={chooseModel}>GGUF wählen</button><button className="secondary small" disabled={Boolean(busy)} onClick={chooseModelManifest}>Manifest wählen</button><button className="primary small" disabled={!modelFile || !modelManifest || Boolean(busy)} onClick={() => run("RegisterLocalModel", { model_file_reference: modelFile?.file_ref, manifest_file_reference: modelManifest?.file_ref }, "Modell wurde verifiziert und lokal registriert. Der Status wird beim nächsten Öffnen aktualisiert.")}>Modell registrieren</button>{localModel.envelope?.data.status === "READY" ? <button className="secondary small" disabled={Boolean(busy)} onClick={() => run("DisableLocalModel", {}, "Lokale AI wurde deaktiviert.")}>Deaktivieren</button> : localModel.envelope?.data.model ? <button className="secondary small" disabled={Boolean(busy)} onClick={() => run("EnableLocalModel", {}, "Lokale AI wird gestartet.")}>Aktivieren</button> : null}</div></article>
-      <article className="panel recovery-card category-evaluation-card"><span className={`recovery-icon ${shadow.envelope?.data.enabled ? "ok" : "warn"}`}>◎</span><div><h3>Kategorie-Evaluation</h3><p>Das lokale Modell bewertet geeignete Transaktionen im Hintergrund. Vorhersagen ändern keine Kategorien und dienen ausschließlich der lokalen Qualitätsmessung.</p><strong>Shadow Mode {shadow.envelope?.data.enabled ? "aktiv" : "inaktiv"}</strong><small>{shadow.envelope?.data.predictions ?? 0} Vorhersagen · {shadow.envelope?.data.evaluated ?? 0} ausgewertet · {shadow.envelope?.data.pending_ground_truth ?? 0} ohne Ground Truth</small><div className="shadow-metrics"><span><b>{percent(evaluation.envelope?.data.overall_accuracy)}</b>Gesamt</span>{["0.90", "0.95", "0.97", "0.99"].map((threshold) => { const metric = evaluation.envelope?.data.thresholds?.[threshold]; return <span key={threshold}><b>{percent(metric?.accuracy)}</b>≥ {Number(threshold) * 100} % <small>{metric?.status === "INSUFFICIENT_DATA" ? "Noch nicht genügend Daten" : `${metric?.sample_count ?? 0} Fälle`}</small></span>; })}</div><details className="evaluation-details"><summary>Details anzeigen</summary><p>Confidence ist eine Selbsteinschätzung des Modells, keine kalibrierte Wahrscheinlichkeit. Kennzahlen erscheinen erst ab {evaluation.envelope?.data.minimum_sample ?? 30} Fällen.</p><div className="table-panel"><table><thead><tr><th>Kategorie</th><th>Fälle</th><th>Precision</th><th>Recall</th></tr></thead><tbody>{(evaluation.envelope?.data.categories ?? []).filter((item) => item.cases > 0).map((item) => <tr key={item.category_code}><td>{categoryLabel(item.category_code)}</td><td>{item.cases}</td><td>{item.status === "READY" ? percent(item.precision) : "Noch nicht genügend Daten"}</td><td>{item.status === "READY" ? percent(item.recall) : "–"}</td></tr>)}</tbody></table></div></details></div><div className="card-actions"><button className="secondary small" disabled={Boolean(busy) || localModel.envelope?.data.status !== "READY"} onClick={() => run(shadow.envelope?.data.enabled ? "DisableCategoryShadowMode" : "EnableCategoryShadowMode", {}, shadow.envelope?.data.enabled ? "Kategorie-Shadow-Mode wurde deaktiviert. Vorhandene Evaluationen bleiben erhalten." : "Kategorie-Shadow-Mode wurde aktiviert.").then(() => setShadowRefresh((value) => value + 1))}>{shadow.envelope?.data.enabled ? "Deaktivieren" : "Aktivieren"}</button><button className="primary small" disabled={Boolean(busy) || !shadow.envelope?.data.enabled || (evaluationPreview.envelope?.data.eligible_transaction_count ?? 0) === 0} onClick={() => run("StartCategoryEvaluationRun", {}, `${evaluationPreview.envelope?.data.eligible_transaction_count ?? 0} bestätigte Transaktionen wurden lokal ausgewertet.`).then(() => setShadowRefresh((value) => value + 1))}>Historische Kategorien auswerten</button><small>{evaluationPreview.envelope?.data.eligible_transaction_count ?? 0} bestätigte Transaktionen geeignet · nur lokal</small></div></article>
+      <article className="panel recovery-card category-evaluation-card"><span className={`recovery-icon ${shadow.envelope?.data.enabled ? "ok" : "warn"}`}>◎</span><div><h3>Kategorie-Evaluation</h3><p>Das lokale Modell bewertet geeignete Transaktionen im Hintergrund. Vorhersagen ändern keine Kategorien und dienen ausschließlich der lokalen Qualitätsmessung.</p><strong>Shadow Mode {shadow.envelope?.data.enabled ? "aktiv" : "inaktiv"}</strong><small>{shadow.envelope?.data.predictions ?? 0} Vorhersagen · {shadow.envelope?.data.evaluated ?? 0} ausgewertet · {shadow.envelope?.data.pending_ground_truth ?? 0} ohne Ground Truth</small><div className="shadow-metrics"><span><b>{percent(evaluation.envelope?.data.overall_accuracy)}</b>Gesamt</span>{["0.90", "0.95", "0.97", "0.99"].map((threshold) => { const metric = evaluation.envelope?.data.thresholds?.[threshold]; return <span key={threshold}><b>{percent(metric?.accuracy)}</b>≥ {Number(threshold) * 100} % <small>{metric?.status === "INSUFFICIENT_DATA" ? "Noch nicht genügend Daten" : `${metric?.sample_count ?? 0} Fälle`}</small></span>; })}</div><details className="evaluation-details"><summary>Details anzeigen</summary><p>Confidence ist eine Selbsteinschätzung des Modells, keine kalibrierte Wahrscheinlichkeit. Kennzahlen erscheinen erst ab {evaluation.envelope?.data.minimum_sample ?? 30} Fällen.</p><div className="table-panel"><table><thead><tr><th>Kategorie</th><th>Fälle</th><th>Precision</th><th>Recall</th></tr></thead><tbody>{(evaluation.envelope?.data.categories ?? []).filter((item) => item.cases > 0).map((item) => <tr key={item.category_code}><td>{categoryLabel(item.category_code)}</td><td>{item.cases}</td><td>{item.status === "READY" ? percent(item.precision) : "Noch nicht genügend Daten"}</td><td>{item.status === "READY" ? percent(item.recall) : "–"}</td></tr>)}</tbody></table></div></details></div><div className="card-actions"><button className="secondary small" disabled={Boolean(busy) || localModel.envelope?.data.status !== "READY"} onClick={() => run(shadow.envelope?.data.enabled ? "DisableCategoryShadowMode" : "EnableCategoryShadowMode", {}, shadow.envelope?.data.enabled ? "Kategorie-Shadow-Mode wurde deaktiviert. Vorhandene Evaluationen bleiben erhalten." : "Kategorie-Shadow-Mode wurde aktiviert.").then(() => setShadowRefresh((value) => value + 1))}>{shadow.envelope?.data.enabled ? "Deaktivieren" : "Aktivieren"}</button><button className="primary small" disabled={Boolean(busy) || Boolean(evaluationJob) || aiJobs.busy.includes("evaluation") || !shadow.envelope?.data.enabled || (evaluationPreview.envelope?.data.eligible_transaction_count ?? 0) === 0} onClick={() => void aiJobs.start()}>{evaluationJob ? "Auswertung im Dashboard" : "Historische Kategorien auswerten"}</button><small>{evaluationPreview.envelope?.data.eligible_transaction_count ?? 0} bestätigte Transaktionen geeignet · nur lokal</small>{aiJobs.error && <small role="alert">{aiJobs.error}</small>}</div></article>
       <CalibrationComparison data={evaluation.envelope?.data} />
+      <article className="panel recovery-card category-evaluation-card provider-metrics">
+        <header>
+          <div><h3>Zeitgetrennte Kategorieprüfung</h3><p>Prüft einen späteren Monat mit dem Memory-Stand vor dessen Import. Die Zielkategorien stammen aus manuellen Entscheidungen.</p></div>
+          <label>Prüfmonat<input type="month" value={holdoutMonth}
+            onChange={(event) => { if (event.target.value) setHoldoutMonth(event.target.value); }} /></label>
+        </header>
+        <p><strong>Automatische Zuordnungen</strong> · Manuelle Bestätigung erforderlich</p>
+        <button className="primary small" disabled={Boolean(evaluationJob) || aiJobs.busy.includes("evaluation")
+          || !shadow.envelope?.data.enabled || localModel.envelope?.data.status !== "READY"}
+          onClick={() => void aiJobs.start(undefined, holdoutMonth)}>Prüfmonat auswerten</button>
+        {holdout.error && <p role="alert">{holdout.error}</p>}
+        {holdout.envelope?.data.status === "NO_COMPLETED_RUN" && <p>Für diesen Monat liegt keine abgeschlossene zeitgetrennte Prüfung vor.</p>}
+        {holdout.envelope?.data.status === "COMPLETED" && <>
+          <p>{holdout.envelope.data.model_id} {holdout.envelope.data.model_version} · {holdout.envelope.data.total} Fälle · {holdout.envelope.data.failed} Modellfehler</p>
+          <div className="table-panel"><table>
+            <thead><tr><th>Gruppe</th><th>Bewertet</th><th>Trefferquote</th><th>Untere Grenze (95 %)</th></tr></thead>
+            <tbody>{holdout.envelope.data.cohorts?.map((row) => <tr key={row.cohort}>
+              <th scope="row">{temporalCohortLabels[row.cohort]}</th><td>{row.sample_count}</td>
+              <td>{percent(row.accuracy)}</td><td>{percent(row.lower_bound)}</td>
+            </tr>)}</tbody>
+          </table></div>
+          <p>Die Kennzahlen gelten für diesen Prüfmonat. Sie erteilen keine Freigabe für automatische Zuordnungen.</p>
+        </>}
+      </article>
+      <ProviderMemoryMetrics month={providerMonth} onMonth={setProviderMonth} monthLabel={monthLabel}
+        data={providerReport.envelope?.data} error={providerReport.error} />
       <article className="panel recovery-card"><span className="recovery-icon">▣</span><div><h3>Datensicherung</h3><p>Vollständige, authentifiziert verschlüsselte Archive mit unabhängigem lokalem Schlüssel.</p><strong>{rows.length} lokale Backups</strong><small>{latest?.created_at ? `Zuletzt ${date(latest.created_at)}` : "Noch keine Sicherung"}</small></div><button className="primary small" disabled={Boolean(busy)} onClick={() => run("CreateBackup", {}, "Backup wurde vollständig erstellt und verifiziert.")}>Backup erstellen</button></article>
       <article className="panel recovery-card"><span className="recovery-icon">↺</span><div><h3>Datenwiederherstellung</h3><p>Vor dem atomaren Austausch werden Archiv, Version, Schema und alle enthaltenen Dateien geprüft.</p><strong>{latest ? "Verifiziertes Backup verfügbar" : "Kein gültiges Backup"}</strong><small>Keine Teilwiederherstellung</small></div><button className="secondary small" disabled={!latest || Boolean(busy)} onClick={() => setRestorePath(latest?.path ?? null)}>Wiederherstellen</button></article>
       <article className="panel recovery-card"><span className="recovery-icon">⇧</span><div><h3>Datenexport</h3><p>Portables lokales Finanzarchiv ohne Cloud-Übertragung oder externe Verarbeitung.</p><strong>Verschlüsselt und vollständig</strong><small>Formatversion 1</small></div><button className="secondary small" disabled={Boolean(busy)} onClick={() => run("ExportFinanceData", {}, "Lokales Finanzarchiv wurde exportiert und verifiziert.")}>Archiv exportieren</button></article>

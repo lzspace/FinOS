@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-os.local/finance/schemas/local_suggestion_run_events.schema.json",
+  "title": "Local suggestion run and merchant review events",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "event_id", "event_type", "aggregate_type", "aggregate_id", "aggregate_version", "occurred_at", "correlation_id", "causation_id", "payload"],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "event_id": { "type": "string", "pattern": "^evt_[a-f0-9]{32}$" },
+    "event_type": { "enum": ["LocalSuggestionRunStarted", "LocalSuggestionRunUpdated", "MerchantNameSuggested", "MerchantNameSuggestionDecided", "MerchantNameResolutionMeasured", "LocalAIJobDismissed"] },
+    "aggregate_type": { "enum": ["LocalSuggestionRun", "MerchantNameSuggestion", "MerchantNameResolution", "LocalAIJob"] },
+    "aggregate_id": { "type": "string" },
+    "aggregate_version": { "type": "integer", "minimum": 1 },
+    "occurred_at": { "type": "string", "format": "date-time" },
+    "correlation_id": { "type": "string" },
+    "causation_id": { "type": "string" },
+    "payload": { "type": "object" }
+  },
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model_id", "model_version", "inference_policy_version", "merchant_policy_version", "retrieval_policy_version", "taxonomy_version"],
+      "properties": {
+        "model_id": { "type": "string" },
+        "model_version": { "type": "string" },
+        "inference_policy_version": { "type": "string" },
+        "merchant_policy_version": { "type": "string" },
+        "retrieval_policy_version": { "type": "string" },
+        "taxonomy_version": { "type": "string" }
+      }
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["transaction_id", "kind"],
+      "properties": {
+        "transaction_id": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["CATEGORY", "MERCHANT"] }
+      }
+    },
+    "start": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "period", "status", "total", "transaction_count", "processed", "category_generated", "merchant_generated", "failed", "skipped", "tasks", "model"],
+      "properties": {
+        "run_id": { "type": "string", "pattern": "^lsr_[a-f0-9]{32}$" },
+        "period": { "type": "string", "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$" },
+        "status": { "const": "RUNNING" },
+        "total": { "type": "integer", "minimum": 1 },
+        "transaction_count": { "type": "integer", "minimum": 1 },
+        "processed": { "const": 0 },
+        "category_generated": { "const": 0 },
+        "merchant_generated": { "const": 0 },
+        "failed": { "const": 0 },
+        "skipped": { "const": 0 },
+        "tasks": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/task" } },
+        "model": { "$ref": "#/$defs/model" }
+      }
+    },
+    "progress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "dependentRequired": { "processed": ["category_generated", "merchant_generated", "failed", "skipped"] },
+      "properties": {
+        "status": { "enum": ["RUNNING", "PAUSED", "COMPLETED", "CANCELLED"] },
+        "processed": { "$ref": "#/$defs/count" },
+        "category_generated": { "$ref": "#/$defs/count" },
+        "merchant_generated": { "$ref": "#/$defs/count" },
+        "failed": { "$ref": "#/$defs/count" },
+        "skipped": { "$ref": "#/$defs/count" }
+      }
+    },
+    "merchant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["suggestion_id", "transaction_id", "normalized_event_id", "suggested_name"],
+      "properties": {
+        "suggestion_id": { "type": "string", "pattern": "^mns_[a-f0-9]{32}$" },
+        "transaction_id": { "type": "string", "minLength": 1 },
+        "normalized_event_id": { "type": "string", "pattern": "^evt_[a-f0-9]{32}$" },
+        "suggested_name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "source": { "enum": ["MEMORY", "LLM"] },
+        "provider_memory_policy": { "type": "string" },
+        "memory_match": { "enum": ["MISS", "CONFLICT"] },
+        "model_id": { "type": "string" },
+        "model_version": { "type": "string" },
+        "inference_policy_version": { "type": "string" },
+        "merchant_policy_version": { "type": "string" },
+        "retrieval_policy_version": { "type": "string" },
+        "taxonomy_version": { "type": "string" }
+      },
+      "if": { "required": ["source"], "properties": { "source": { "const": "MEMORY" } } },
+      "then": { "required": ["provider_memory_policy"], "not": { "required": ["model_id"] } },
+      "else": { "required": ["model_id", "model_version", "inference_policy_version", "merchant_policy_version"] }
+    },
+    "measurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["period", "source", "match", "outcome", "duration_ms", "policy_version"],
+      "properties": {
+        "period": { "type": "string", "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$" },
+        "source": { "enum": ["MEMORY", "LLM"] },
+        "match": { "enum": ["HIT", "MISS", "CONFLICT"] },
+        "outcome": { "enum": ["GENERATED", "SKIPPED", "FAILED"] },
+        "duration_ms": { "$ref": "#/$defs/count" },
+        "policy_version": { "type": "string" }
+      },
+      "if": { "properties": { "source": { "const": "MEMORY" } } },
+      "then": { "properties": { "match": { "const": "HIT" } } },
+      "else": { "properties": { "match": { "enum": ["MISS", "CONFLICT"] } } }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["transaction_id", "status", "selected_name"],
+      "properties": {
+        "transaction_id": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["CONFIRMED", "CORRECTED", "REJECTED"] },
+        "selected_name": { "type": ["string", "null"], "minLength": 1, "maxLength": 100 }
+      },
+      "if": { "properties": { "status": { "const": "REJECTED" } } },
+      "then": { "properties": { "selected_name": { "type": "null" } } },
+      "else": { "properties": { "selected_name": { "type": "string" } } }
+    }
+  },
+  "oneOf": [
+    { "properties": { "event_type": { "const": "LocalAIJobDismissed" }, "aggregate_type": { "const": "LocalAIJob" }, "aggregate_id": { "pattern": "^(lsr|cer)_[a-f0-9]{32}$" }, "payload": { "maxProperties": 0 } } },
+    { "properties": { "event_type": { "const": "LocalSuggestionRunStarted" }, "aggregate_type": { "const": "LocalSuggestionRun" }, "aggregate_id": { "pattern": "^lsr_[a-f0-9]{32}$" }, "payload": { "$ref": "#/$defs/start" } } },
+    { "properties": { "event_type": { "const": "LocalSuggestionRunUpdated" }, "aggregate_type": { "const": "LocalSuggestionRun" }, "aggregate_id": { "pattern": "^lsr_[a-f0-9]{32}$" }, "payload": { "$ref": "#/$defs/progress" } } },
+    { "properties": { "event_type": { "const": "MerchantNameSuggested" }, "aggregate_type": { "const": "MerchantNameSuggestion" }, "aggregate_id": { "pattern": "^mns_[a-f0-9]{32}$" }, "payload": { "$ref": "#/$defs/merchant" } } },
+    { "properties": { "event_type": { "const": "MerchantNameSuggestionDecided" }, "aggregate_type": { "const": "MerchantNameSuggestion" }, "aggregate_id": { "pattern": "^mns_[a-f0-9]{32}$" }, "payload": { "$ref": "#/$defs/decision" } } },
+    { "properties": { "event_type": { "const": "MerchantNameResolutionMeasured" }, "aggregate_type": { "const": "MerchantNameResolution" }, "aggregate_id": { "pattern": "^mnr_[a-f0-9]{32}$" }, "payload": { "$ref": "#/$defs/measurement" } } }
+  ]
+}

@@ -126,6 +126,7 @@ nav { display: grid; gap: 5px; margin-top: 24px; }
 .trace-actions code { overflow-wrap: anywhere; }
 .account-audit-list > div { display: grid; grid-template-columns: 90px 1fr 32px; align-items: start; gap: 12px; }
 .hero-row, .section-intro { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-bottom: 22px; }
+.section-actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; flex-wrap: wrap; }
 .hero-row h2, .section-intro h2 { margin-bottom: 7px; font: 500 24px/1.2 Georgia, serif; }
 .hero-row p, .section-intro p { margin: 0; color: var(--muted); font-size: 13px; }
 .primary, .secondary, .text-button { border: 0; border-radius: 8px; padding: 10px 14px; font-size: 11px; font-weight: 800; }
@@ -777,6 +778,47 @@ td small { margin-top: 3px; color: #84908d; }
 .system-categories p { color: var(--muted); font-size: 9px; }
 .system-categories > div { display: flex; flex-wrap: wrap; gap: 7px; }
 .suggestion-summary { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; margin-bottom: 18px; }
+.ai-generation-progress { display: grid; grid-template-columns: minmax(0,1fr) minmax(220px,.55fr); gap: 28px; align-items: center; margin: -5px 0 16px; padding: 17px 20px; border-color: #a9cfc4; background: linear-gradient(105deg,#f4faf7 0%,#edf7f3 100%); }
+.ai-generation-progress-copy strong { display: block; margin: 4px 0 5px; color: var(--green-deep); font-size: 13px; }
+.ai-generation-progress-copy p { margin: 0; max-width: 680px; color: var(--muted); font-size: 9px; line-height: 1.45; }
+.ai-generation-progress-state { display: grid; gap: 7px; }
+.ai-generation-progress-state progress { width: 100%; height: 8px; overflow: hidden; border: 0; border-radius: 99px; accent-color: var(--green); }
+.ai-generation-progress-state progress::-webkit-progress-bar { border-radius: 99px; background: #d8e8e2; }
+.ai-generation-progress-state progress:indeterminate::-webkit-progress-value { border-radius: 99px; background: var(--green); }
+.ai-generation-progress-state small { color: var(--green-deep); font-size: 8px; font-weight: 800; }
+.local-suggestion-run, .merchant-name-review {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 20px;
+  margin-bottom: 16px;
+}
+.local-suggestion-run h3 { margin-top: 0; }
+.dashboard-ai-jobs { margin: 14px 0 6px; }
+.dashboard-ai-jobs .panel-header { padding: 10px 16px 3px; }
+.dashboard-ai-jobs ul, .dashboard-ai-history ul { list-style: none; margin: 0; padding: 0; }
+.dashboard-ai-job { display: grid; gap: 3px; padding: 6px 16px 8px; }
+.dashboard-ai-job + .dashboard-ai-job { border-top: 1px solid var(--line); }
+.dashboard-ai-job-heading, .dashboard-ai-job-progress, .dashboard-ai-job-footer {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px;
+}
+.dashboard-ai-job-heading { font-size: 11px; }
+.dashboard-ai-job-progress, .dashboard-ai-job-footer small, .dashboard-ai-job details { font-size: 10px; color: var(--muted); }
+.dashboard-ai-job-progress strong { color: var(--green-deep); font-variant-numeric: tabular-nums; }
+.dashboard-ai-job progress { width: 100%; height: 5px; accent-color: var(--green); display: block; }
+.dashboard-ai-job-footer .section-actions { margin-left: auto; }
+.dashboard-ai-job-footer button { min-height: 24px; padding: 3px 8px; }
+.dashboard-ai-expand, .dashboard-ai-history > summary { margin: 2px 16px 8px; }
+.dashboard-ai-history > summary { cursor: pointer; color: var(--green-deep); font-size: 11px; }
+.local-suggestion-run progress { width: min(100%, 24rem); accent-color: var(--green); }
+.merchant-name-suggestions { margin-top: 24px; }
+.merchant-name-review label { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.merchant-name-editor label { display: grid; gap: 6px; margin: 8px 0; }
+.provider-metrics { display: block; grid-column: 1 / -1; }
+.provider-metrics header, .provider-rates { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; }
+.provider-rates dd { margin: 4px 0 0; font-weight: 700; }
 .suggestion-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin: 0 0 16px; }
 .suggestion-filters { display: flex; flex-wrap: wrap; gap: 6px; }
 .suggestion-filters button { padding: 7px 11px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); background: white; font-size: 9px; cursor: pointer; }
@@ -805,7 +847,7 @@ td small { margin-top: 3px; color: #84908d; }
   .import-stepper { grid-template-columns: repeat(5,27px); justify-content: space-between; gap: 0; }.import-stepper li, .import-stepper li:last-child { position: relative; grid-template-columns: 27px; }.import-stepper strong { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }.import-stepper li > i { position: absolute; left: 27px; width: calc((100vw - 120px) / 4); min-width: 28px; margin: 0; }
   .account-detail-metrics, .account-workspace-grid, .account-overview-context, .carry-forward-card { grid-template-columns: 1fr; }.account-overview-actions { width: 100%; align-items: flex-start; flex-direction: column; }.account-workspace-card > footer { align-items: flex-start; flex-direction: column; }.account-period-stats { grid-template-columns: 1fr; }.account-period-stats > b, .balance-adjustment { grid-column: 1; }
   .import-facts { grid-template-columns: 1fr 1fr; }.import-facts > div[class] { grid-column: span 1; }.import-facts .fact-period, .import-facts .fact-profile, .import-facts .fact-content { grid-column: 1 / -1; }.section-cards, .preview-list, .result-sections, .result-metrics, .happy-import-summary, .technical-facts { grid-template-columns: 1fr; }.mapping-controls { grid-template-columns: 1fr; }.position-row { grid-template-columns: 1fr 1fr; }.relation-list article, .history-table article, .happy-section-list article { grid-template-columns: 1fr; }.history-table article > div:last-child { justify-content: flex-start; }
-  .transaction-dialog-head { flex-direction: column-reverse; gap: 12px; }.category-editor { grid-template-columns: 1fr; }.category-editor .new-category-row, .category-editor .remember-rule, .category-editor > .primary { grid-column: 1; }.transaction-facts { grid-template-columns: 1fr; }.suggestion-decision, .suggestion-transaction, .import-detail-head { align-items: flex-start; flex-direction: column; }.suggestion-decision > div { justify-content: flex-start; }.suggestion-details { grid-template-columns: 1fr; }.import-detail-metrics, .import-detail-sections dl { grid-template-columns: 1fr 1fr; }.import-transaction-toolbar { align-items: stretch; flex-direction: column; }.import-transaction-toolbar select { width: 100%; min-width: 0; }
+  .transaction-dialog-head { flex-direction: column-reverse; gap: 12px; }.category-editor { grid-template-columns: 1fr; }.category-editor .new-category-row, .category-editor .remember-rule, .category-editor > .primary { grid-column: 1; }.transaction-facts { grid-template-columns: 1fr; }.suggestion-decision, .suggestion-transaction, .import-detail-head { align-items: flex-start; flex-direction: column; }.suggestion-decision > div { justify-content: flex-start; }.suggestion-details, .ai-generation-progress { grid-template-columns: 1fr; }.import-detail-metrics, .import-detail-sections dl { grid-template-columns: 1fr 1fr; }.import-transaction-toolbar { align-items: stretch; flex-direction: column; }.import-transaction-toolbar select { width: 100%; min-width: 0; }
   .transaction-filters { grid-template-columns: 1fr; }.bulk-bar { position: static; align-items: stretch; flex-direction: column; }.bulk-bar select { width: 100%; }.bulk-bar small { margin-left: 0; }.transaction-sidepanel { width: 100%; padding: 24px 18px; }.sidepanel-category { grid-template-columns: 1fr; }.sidepanel-category button { justify-self: start; }
   .manual-balance-fields { grid-template-columns: 1fr; }
   .automatic-balance-suggestion { grid-template-columns: 1fr; }.automatic-balance-actions { grid-column: 1; grid-template-columns: 1fr; justify-content: stretch; }.automatic-balance-unavailable { align-items: flex-start; flex-direction: column; }

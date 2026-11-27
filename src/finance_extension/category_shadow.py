@@ -11,6 +11,7 @@ import re
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
+from math import sqrt
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
@@ -20,6 +21,7 @@ from .classification import active_classifications, confirm_classification, crea
 from .classification_memory import (
     MEMORY_POLICY_VERSION,
     RETRIEVAL_POLICY_VERSION,
+    TEMPORAL_RETRIEVAL_POLICY_VERSION,
     memory_fingerprint,
     retrieve_classification_context,
 )
@@ -30,6 +32,7 @@ from .local_model import (
     StructuredInferenceRequest,
 )
 from .reconciliation import reconciled_transactions
+from .provider_memory import confirmed_provider_decisions
 from .store import LocalFinanceStore, StoreInvariantError
 
 CATEGORY_SUGGESTION_VERSION = "1.0.0"
@@ -303,24 +306,59 @@ def _suggestion_request(
     store: LocalFinanceStore,
     transaction: dict[str, Any],
     memory_context: dict[str, Any],
+    *,
+    category_codes: list[str] | None = None,
 ) -> dict[str, Any]:
-    categories = _direction_categories(store, transaction["direction"])
+    categories = (
+        _direction_categories(store, transaction["direction"])
+        if category_codes is None else category_codes
+    )
     return {
         "purpose": "CATEGORY_SUGGESTION",
         "transaction": {
             "merchant": _redact_text(transaction.get("counterparty")),
+            **({"confirmed_provider_name": _redact_text(memory_context["confirmed_provider_name"])}
+               if memory_context.get("confirmed_provider_name") else {}),
             "description": _redact_text(transaction.get("normalized_description")),
             "direction": transaction["direction"],
             "amount_bucket": _amount_bucket(transaction["amount"]),
             "currency": transaction["currency"],
             "recurring": False,
         },
-        "classification_memory_context": memory_context,
+        "classification_memory_context": {
+            key: value for key, value in memory_context.items()
+            if key not in {"confirmed_provider_name", "provider_name_decision_id"}
+        },
         "allowed_categories": [
             {"code": code, "label": CATEGORY_LABELS.get(code, code.replace("_", " ").title())}
             for code in categories
         ],
     }
+
+
+def _infer_validated_category(
+    model: LocalModelProvider, body: dict[str, Any],
+) -> dict[str, Any]:
+    allowed = [item["code"] for item in body["allowed_categories"]]
+
+    def semantic_validator(candidate: dict[str, Any]) -> bool:
+        return validate_category_suggestion(candidate, allowed_categories=allowed)
+
+    output = model.infer_structured(StructuredInferenceRequest(
+        purpose="CATEGORY_SUGGESTION",
+        prompt=json.dumps(body, ensure_ascii=False, sort_keys=True),
+        output_schema=CATEGORY_SUGGESTION_SCHEMA,
+        semantic_validator=semantic_validator,
+    ))
+    try:
+        Draft202012Validator(CATEGORY_SUGGESTION_SCHEMA, format_checker=FormatChecker()).validate(
+            output
+        )
+    except ValidationError as exc:
+        raise LocalModelError("LOCAL_AI_SCHEMA_VALIDATION_FAILED") from exc
+    if not semantic_validator(output):
+        raise LocalModelError("LOCAL_AI_SEMANTIC_VALIDATION_FAILED")
+    return output
 
 
 def validate_category_suggestion(
@@ -425,6 +463,7 @@ def category_suggestion_states(
         relations = reconciled_transactions(store, transactions)
         classifications = active_classifications(store)
         memory_snapshot = memory_fingerprint(store)
+        providers = confirmed_provider_decisions(store)
         for state in states.values():
             if state["status"] != "PENDING":
                 continue
@@ -434,6 +473,7 @@ def category_suggestion_states(
                 relations=relations,
                 classifications=classifications,
                 memory_snapshot=memory_snapshot,
+                provider_decision_id=providers.get(state["transaction_id"], {}).get("decision_id"),
             )
             if reason:
                 state["status"] = "STALE"
@@ -448,6 +488,7 @@ def _suggestion_stale_reason_from_context(
     relations: dict[str, dict[str, Any]],
     classifications: dict[str, dict[str, Any]],
     memory_snapshot: str,
+    provider_decision_id: str | None = None,
 ) -> str | None:
     transaction_id = suggestion["transaction_id"]
     normalized = normalized_events.get(transaction_id)
@@ -461,6 +502,10 @@ def _suggestion_stale_reason_from_context(
         return "RETRIEVAL_POLICY_CHANGED"
     if suggestion.get("memory_snapshot_version") != memory_snapshot:
         return "CLASSIFICATION_MEMORY_CHANGED"
+    if suggestion.get("provider_name_decision_id") and (
+        suggestion["provider_name_decision_id"] != provider_decision_id
+    ):
+        return "PROVIDER_NAME_CHANGED"
     if not _transaction_eligibility(
         normalized["payload"], relations.get(transaction_id, {})
     )["eligible"]:
@@ -541,7 +586,9 @@ def generate_category_shadow_suggestion(
     if not isinstance(model, dict):
         raise LocalModelError("LOCAL_AI_UNAVAILABLE")
     transaction = _transactions(store)[transaction_id]
-    memory_context = retrieve_classification_context(store, transaction_id)
+    memory_context = retrieve_classification_context(
+        store, transaction_id, use_confirmed_provider=mode == "SUGGESTION",
+    )
     if existing := _existing_suggestion(
         store,
         transaction_id=transaction_id,
@@ -558,28 +605,8 @@ def generate_category_shadow_suggestion(
         if event["payload"]["transaction_id"] == transaction_id
     )
     body = _suggestion_request(store, transaction, memory_context)
-    allowed = [item["code"] for item in body["allowed_categories"]]
-
-    def semantic_validator(candidate: dict[str, Any]) -> bool:
-        return validate_category_suggestion(candidate, allowed_categories=allowed)
-
     try:
-        output = local_model.infer_structured(
-            StructuredInferenceRequest(
-                purpose="CATEGORY_SUGGESTION",
-                prompt=json.dumps(body, ensure_ascii=False, sort_keys=True),
-                output_schema=CATEGORY_SUGGESTION_SCHEMA,
-                semantic_validator=semantic_validator,
-            )
-        )
-        try:
-            Draft202012Validator(
-                CATEGORY_SUGGESTION_SCHEMA, format_checker=FormatChecker()
-            ).validate(output)
-        except ValidationError as exc:
-            raise LocalModelError("LOCAL_AI_SCHEMA_VALIDATION_FAILED") from exc
-        if not semantic_validator(output):
-            raise LocalModelError("LOCAL_AI_SEMANTIC_VALIDATION_FAILED")
+        output = _infer_validated_category(local_model, body)
     except LocalModelError as exc:
         error_code = str(exc).split(":", 1)[0]
         command_id = _id("cmd")
@@ -630,6 +657,8 @@ def generate_category_shadow_suggestion(
         "retrieved_example_count": memory_context["retrieved_count"],
         "taxonomy_version": TAXONOMY_VERSION,
         "suggestion_schema_version": CATEGORY_SUGGESTION_VERSION,
+        **({"provider_name_decision_id": memory_context["provider_name_decision_id"]}
+           if "provider_name_decision_id" in memory_context else {}),
         "mode": mode,
         "created_at": _now(),
     }
@@ -671,13 +700,68 @@ def generate_live_shadow_suggestions(
 
 
 def generate_visible_category_suggestions(
-    store: LocalFinanceStore, local_model: LocalModelProvider
+    store: LocalFinanceStore,
+    local_model: LocalModelProvider,
+    *,
+    period: str | None = None,
+    max_batch_size: int | None = None,
 ) -> dict[str, int]:
     generated = failed = skipped = 0
-    for transaction_id in _transactions(store):
-        if not _is_unresolved_for_suggestion(store, transaction_id):
+    if period is not None and re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period) is None:
+        raise StoreInvariantError("CATEGORY_SUGGESTION_PERIOD_INVALID")
+    if max_batch_size is not None and (
+        max_batch_size < 1 or max_batch_size > DEFAULT_MAX_BATCH_SIZE
+    ):
+        raise StoreInvariantError("CATEGORY_SUGGESTION_BATCH_SIZE_INVALID")
+    transactions = _transactions(store)
+    transaction_ids = [
+        transaction_id
+        for transaction_id, transaction in transactions.items()
+        if period is None
+        or str(transaction.get("booking_date", "")).startswith(period)
+    ]
+    transaction_ids.sort(
+        key=lambda transaction_id: (
+            str(transactions[transaction_id].get("booking_date", "")),
+            transaction_id,
+        )
+    )
+    candidates = []
+    for transaction_id in transaction_ids:
+        if _is_unresolved_for_suggestion(store, transaction_id):
+            candidates.append(transaction_id)
+        else:
             skipped += 1
-            continue
+    if not candidates:
+        return {"generated": generated, "failed": failed, "skipped": skipped}
+
+    model_status = local_model.status()
+    current_model = model_status.get("model")
+    current_memory_snapshot = memory_fingerprint(store)
+    pending_transaction_ids = {
+        str(item["transaction_id"])
+        for item in category_suggestion_states(store).values()
+        if item["status"] == "PENDING"
+        and isinstance(current_model, dict)
+        and item.get("model_id") == current_model.get("model_id")
+        and item.get("model_version") == current_model.get("model_version")
+        and item.get("inference_policy_version")
+        == str(current_model.get("inference_policy_version", INFERENCE_POLICY_VERSION))
+        and item.get("retrieval_policy_version") == RETRIEVAL_POLICY_VERSION
+        and item.get("memory_snapshot_version") == current_memory_snapshot
+        and item.get("taxonomy_version") == TAXONOMY_VERSION
+    }
+    missing_candidates = []
+    for transaction_id in candidates:
+        if transaction_id in pending_transaction_ids:
+            skipped += 1
+        else:
+            missing_candidates.append(transaction_id)
+    candidates = missing_candidates
+    if max_batch_size is not None:
+        skipped += max(0, len(candidates) - max_batch_size)
+        candidates = candidates[:max_batch_size]
+    for transaction_id in candidates:
         try:
             result = generate_category_shadow_suggestion(
                 store, local_model, transaction_id, mode="SUGGESTION"
@@ -1240,6 +1324,7 @@ def _append_run_state(
     payload: dict[str, Any],
     *,
     key: str,
+    temporal_score: dict[str, Any] | None = None,
 ) -> None:
     command_id = _id("cmd")
     event = _event(
@@ -1250,7 +1335,138 @@ def _append_run_state(
         command_id,
         {"run_id": run_id, **payload},
     )
-    _append(store, event_type, key, [event])
+    events = [event]
+    if temporal_score is not None:
+        events.append(_event(
+            "TemporalCategoryPredictionScored", "TemporalCategoryEvaluation", _id("tce"), 1,
+            command_id, {"run_id": run_id, **temporal_score},
+        ))
+    _append(store, event_type, key, events)
+
+
+def _temporal_holdout(store: LocalFinanceStore, month: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
+        raise StoreInvariantError("FINANCE_TEMPORAL_MONTH_INVALID")
+    normalized = [
+        event for event in store.events("TransactionNormalized")
+        if event["payload"]["booking_date"].startswith(month)
+    ]
+    classifications = active_classifications(store)
+    relations = reconciled_transactions(store, _transactions(store))
+    truth_ids = {}
+    seen = set()
+    for event in normalized:
+        transaction = event["payload"]
+        transaction_id = transaction["transaction_id"]
+        truth = classifications.get(transaction_id)
+        if not truth or truth["event_type"] != "TransactionClassificationConfirmed":
+            continue
+        payload = truth["payload"]
+        if (
+            payload.get("confirmed_by") not in {"USER", "USER_CONFIRMED", "USER_CORRECTED"}
+            or payload["category_code"] not in CATEGORY_CODES
+            or payload["category_code"] == "UNCLASSIFIED"
+            or not _transaction_eligibility(transaction, relations.get(transaction_id, {}))["eligible"]
+        ):
+            continue
+        identity = (
+            str(transaction.get("counterparty", "")).strip().casefold(),
+            str(transaction.get("normalized_description", "")).strip().casefold(),
+            transaction["currency"], Decimal(transaction["amount"]),
+        )
+        if identity not in seen:
+            seen.add(identity)
+            truth_ids[transaction_id] = truth["event_id"]
+    return {
+        "holdout_month": month,
+        "training_through_sequence": min((event["sequence_number"] for event in normalized), default=1) - 1,
+        "holdout_truth_event_ids": truth_ids,
+    }
+
+
+def _score_temporal_holdout(
+    store: LocalFinanceStore, model: LocalModelProvider, run: dict[str, Any], transaction_id: str,
+) -> dict[str, Any]:
+    transaction = _transactions(store)[transaction_id]
+    truth_rows = store.events_by_ids([run["holdout_truth_event_ids"][transaction_id]])
+    if not truth_rows:
+        return {"status": "SKIPPED"}
+    reference = truth_rows[0]["payload"]["category_code"]
+    context = retrieve_classification_context(
+        store, transaction_id, training_cutoff=(
+            f"{run['holdout_month']}-01", run["training_through_sequence"],
+        ),
+    )
+    if context["memory_snapshot_version"] != run["memory_snapshot_version"]:
+        raise StoreInvariantError("FINANCE_TEMPORAL_MEMORY_CHANGED")
+    category_codes = sorted(
+        code for code in CATEGORY_CODES if code != "UNCLASSIFIED"
+        and code.startswith("INCOME_") == (transaction["direction"] == "CREDIT")
+    )
+    try:
+        prediction = _infer_validated_category(
+            model, _suggestion_request(store, transaction, context, category_codes=category_codes),
+        )
+    except LocalModelError:
+        return {"status": "FAILED"}
+    return {
+        "status": "GENERATED",
+        "temporal_score": {
+            "transaction_id": transaction_id,
+            "reference_event_id": truth_rows[0]["event_id"],
+            "correct": prediction["category_code"] == reference,
+            "raw_confidence": prediction["raw_confidence"],
+            "retrieved_example_count": context["retrieved_count"],
+            "memory_snapshot_version": context["memory_snapshot_version"],
+        },
+    }
+
+
+def _wilson_lower_bound(correct: int, count: int) -> float | None:
+    if not count:
+        return None
+    # One-sided 95% Wilson score limit.
+    z = 1.6448536269514722
+    proportion = correct / count
+    return max(0.0, (
+        proportion + z**2 / (2 * count)
+        - z * sqrt(proportion * (1 - proportion) / count + z**2 / (4 * count**2))
+    ) / (1 + z**2 / count))
+
+
+def temporal_category_report(store: LocalFinanceStore, month: str) -> dict[str, Any]:
+    run = next((
+        row for row in list_category_evaluation_runs(store)
+        if row.get("holdout_month") == month and row["status"] == "COMPLETED"
+    ), None)
+    if not run:
+        return {"status": "NO_COMPLETED_RUN"}
+    scores = [
+        event["payload"] for event in store.events("TemporalCategoryPredictionScored")
+        if event["payload"]["run_id"] == run["run_id"]
+    ]
+    cohorts = []
+    for label, subset in (
+        ("ALL", scores),
+        ("WITH_MEMORY", [row for row in scores if row["retrieved_example_count"] > 0]),
+        ("WITHOUT_MEMORY", [row for row in scores if row["retrieved_example_count"] == 0]),
+        ("CONFIDENCE_BELOW_90", [row for row in scores if row["raw_confidence"] < 0.9]),
+        ("CONFIDENCE_90_TO_97", [row for row in scores if 0.9 <= row["raw_confidence"] < 0.97]),
+        ("CONFIDENCE_FROM_97", [row for row in scores if row["raw_confidence"] >= 0.97]),
+    ):
+        count = len(subset)
+        correct = sum(row["correct"] for row in subset)
+        cohorts.append({
+            "cohort": label, "sample_count": count,
+            "accuracy": correct / count if count else None,
+            "lower_bound": _wilson_lower_bound(correct, count),
+        })
+    return {
+        "status": "COMPLETED", "model_id": run["model_id"], "model_version": run["model_version"],
+        "total": run["total"], "failed": run["failed"], "cohorts": cohorts,
+        "inference_policy_version": run["policy_version"],
+        "retrieval_policy_version": run["retrieval_policy_version"],
+    }
 
 
 def start_category_evaluation_run(
@@ -1259,6 +1475,8 @@ def start_category_evaluation_run(
     *,
     max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
     process: bool = True,
+    retry_transaction_ids: list[str] | None = None,
+    holdout_month: str | None = None,
 ) -> dict[str, Any]:
     if not category_shadow_status(store)["enabled"]:
         raise StoreInvariantError("CATEGORY_SHADOW_DISABLED")
@@ -1268,7 +1486,26 @@ def start_category_evaluation_run(
     if not status.get("available") or not status.get("category_suggestions"):
         raise LocalModelError("LOCAL_AI_UNAVAILABLE")
     model = status["model"]
-    eligible = _eligible_replay_ids(store)[:max_batch_size]
+    holdout = _temporal_holdout(store, holdout_month) if holdout_month is not None else None
+    eligible = list(holdout["holdout_truth_event_ids"]) if holdout else _eligible_replay_ids(store)
+    if retry_transaction_ids is not None:
+        eligible_set = set(eligible)
+        eligible = [identifier for identifier in retry_transaction_ids if identifier in eligible_set]
+    eligible = eligible[:max_batch_size]
+    if holdout and not eligible:
+        raise StoreInvariantError("FINANCE_TEMPORAL_HOLDOUT_EMPTY")
+    if holdout:
+        holdout["holdout_truth_event_ids"] = {
+            transaction_id: holdout["holdout_truth_event_ids"][transaction_id]
+            for transaction_id in eligible
+        }
+        snapshot_version = retrieve_classification_context(
+            store, eligible[0], training_cutoff=(
+                f"{holdout_month}-01", holdout["training_through_sequence"],
+            ),
+        )["memory_snapshot_version"]
+    else:
+        snapshot_version = memory_fingerprint(store)
     run_id = _id("cer")
     _append_run_state(
         store,
@@ -1288,9 +1525,12 @@ def start_category_evaluation_run(
             "model_id": model["model_id"],
             "model_version": model["model_version"],
             "policy_version": str(model.get("inference_policy_version", INFERENCE_POLICY_VERSION)),
-            "retrieval_policy_version": RETRIEVAL_POLICY_VERSION,
-            "memory_snapshot_version": memory_fingerprint(store),
+            "retrieval_policy_version": (
+                TEMPORAL_RETRIEVAL_POLICY_VERSION if holdout else RETRIEVAL_POLICY_VERSION
+            ),
+            "memory_snapshot_version": snapshot_version,
             "taxonomy_version": TAXONOMY_VERSION,
+            **(holdout or {}),
         },
         key=f"category-run:start:{run_id}",
     )
@@ -1301,19 +1541,29 @@ def start_category_evaluation_run(
 
 
 def process_category_evaluation_run(
-    store: LocalFinanceStore, local_model: LocalModelProvider, run_id: str
+    store: LocalFinanceStore, local_model: LocalModelProvider, run_id: str,
+    *, step_limit: int | None = None, expected_processed: int | None = None,
 ) -> dict[str, Any]:
     run = _latest_runs(store).get(run_id)
     if run is None:
         raise StoreInvariantError("CATEGORY_EVALUATION_NOT_FOUND")
+    if run["status"] != "RUNNING" or (
+        expected_processed is not None and expected_processed != run["processed"]
+    ):
+        return run
+    if run.get("holdout_month") and not category_shadow_status(store)["enabled"]:
+        raise StoreInvariantError("CATEGORY_SHADOW_DISABLED")
     status = local_model.status()
     model = status.get("model") or {}
+    expected_retrieval_policy = (
+        TEMPORAL_RETRIEVAL_POLICY_VERSION if run.get("holdout_month") else RETRIEVAL_POLICY_VERSION
+    )
     if (
         not status.get("available")
         or model.get("model_id") != run["model_id"]
         or model.get("model_version") != run["model_version"]
         or str(model.get("inference_policy_version", INFERENCE_POLICY_VERSION)) != run["policy_version"]
-        or run.get("retrieval_policy_version", "NONE") != RETRIEVAL_POLICY_VERSION
+        or run.get("retrieval_policy_version", "NONE") != expected_retrieval_policy
     ):
         raise StoreInvariantError("CATEGORY_EVALUATION_INCOMPATIBLE_MODEL")
     transaction_ids = run.get("transaction_ids", [])
@@ -1321,10 +1571,21 @@ def process_category_evaluation_run(
     succeeded = int(run.get("succeeded", 0))
     failed = int(run.get("failed", 0))
     skipped = int(run.get("skipped", 0))
-    for transaction_id in transaction_ids[processed:]:
-        result = generate_category_shadow_suggestion(
-            store, local_model, transaction_id, mode="EVALUATION_REPLAY"
-        )
+    stop_at = len(transaction_ids) if step_limit is None else processed + step_limit
+    for transaction_id in transaction_ids[processed:stop_at]:
+        if run.get("holdout_month"):
+            result = _score_temporal_holdout(store, local_model, run, transaction_id)
+        else:
+            classification = active_classifications(store).get(transaction_id)
+            if (
+                classification and classification["event_type"] == "TransactionClassificationConfirmed"
+                and transaction_eligibility(store, transaction_id)["eligible"]
+            ):
+                result = generate_category_shadow_suggestion(
+                    store, local_model, transaction_id, mode="EVALUATION_REPLAY"
+                )
+            else:
+                result = {"status": "SKIPPED"}
         processed += 1
         if result["status"] == "GENERATED":
             succeeded += 1
@@ -1346,7 +1607,10 @@ def process_category_evaluation_run(
                 "last_processed_transaction_id": transaction_id,
             },
             key=f"category-run:progress:{run_id}:{processed}",
+            temporal_score=result.get("temporal_score"),
         )
+    if processed < len(transaction_ids):
+        return get_category_evaluation_run(store, run_id)
     _append_run_state(
         store,
         run_id,
@@ -1373,22 +1637,25 @@ def pause_category_evaluation_run(store: LocalFinanceStore, run_id: str) -> dict
         raise StoreInvariantError("CATEGORY_EVALUATION_NOT_FOUND")
     if run["status"] not in {"RUNNING", "INTERRUPTED"}:
         return run
-    _append_run_state(store, run_id, "CategoryEvaluationRunPaused", {"status": "PAUSED", "paused_at": _now()}, key=f"category-run:pause:{run_id}:{run.get('processed', 0)}")
+    version = store.next_aggregate_version("CategoryEvaluationRun", run_id)
+    _append_run_state(store, run_id, "CategoryEvaluationRunPaused", {"status": "PAUSED", "paused_at": _now()}, key=f"category-run:pause:{run_id}:{version}")
     _mark_run_active(store, run_id, False)
     return get_category_evaluation_run(store, run_id)
 
 
 def resume_category_evaluation_run(
-    store: LocalFinanceStore, local_model: LocalModelProvider, run_id: str
+    store: LocalFinanceStore, local_model: LocalModelProvider, run_id: str, *,
+    process: bool = True,
 ) -> dict[str, Any]:
     run = _latest_runs(store).get(run_id)
     if run is None:
         raise StoreInvariantError("CATEGORY_EVALUATION_NOT_FOUND")
     if run["status"] not in {"PAUSED", "INTERRUPTED"}:
         return run
-    _append_run_state(store, run_id, "CategoryEvaluationRunResumed", {"status": "RUNNING", "resumed_at": _now()}, key=f"category-run:resume:{run_id}:{run.get('processed', 0)}")
+    version = store.next_aggregate_version("CategoryEvaluationRun", run_id)
+    _append_run_state(store, run_id, "CategoryEvaluationRunResumed", {"status": "RUNNING", "resumed_at": _now()}, key=f"category-run:resume:{run_id}:{version}")
     _mark_run_active(store, run_id, True)
-    return process_category_evaluation_run(store, local_model, run_id)
+    return process_category_evaluation_run(store, local_model, run_id) if process else get_category_evaluation_run(store, run_id)
 
 
 def cancel_category_evaluation_run(store: LocalFinanceStore, run_id: str) -> dict[str, Any]:
